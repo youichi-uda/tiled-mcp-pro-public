@@ -1,66 +1,75 @@
 # Tiled MCP Pro
 
-AI-powered map creation with Tiled Map Editor via the Model Context Protocol.
+AI-powered map creation with the Tiled Map Editor via the Model Context Protocol.
 
-**122 tools** across **12 categories** for complete control over maps, layers, tiles, tilesets, objects, and export.
+**105 tools** across **14 categories** (63 in `--lite` mode) for maps, layers, tiles, tilesets, objects, custom properties, Wang terrain placement, Smart Tiles auto-tiling, map rendering and export. Verified on **Tiled 1.12.2** (Windows 11); Tiled 1.11 or later required.
+
+- Website and guides: https://tiled-mcp-pro.abyo.net/
+- Get the full package (extension + MCP server, $10 one-time): https://y1uda.itch.io/tiled-mcp-pro
 
 ## What is Tiled MCP Pro?
 
-Tiled MCP Pro connects AI assistants (Claude, etc.) directly to your running Tiled Map Editor. The AI can create maps, place tiles, manage layers, configure tilesets, and export — all through natural language.
+Tiled MCP Pro connects AI assistants such as Claude Code, Cursor and Claude Desktop to your running Tiled Map Editor. The AI can create maps, place tiles, paint terrain with matching edges, manage layers and tilesets, add objects and properties, render the map to check its own work, and export, all through natural language.
 
-### Tool Categories
+### Tool categories
 
-| Category | Tools | Description |
-|----------|------:|-------------|
-| Map | 14 | Create, open, save, resize, configure maps |
-| Layer | 16 | Tile, object, image, and group layer management |
-| Tile | 12 | Place, fill, stamp, and replace tiles |
-| Tileset | 12 | Create, import, and configure tilesets |
-| Object | 16 | Shapes, text, tile objects, and transforms |
-| Property | 8 | Custom properties on any element |
-| Terrain | 8 | Wang sets, terrain types, auto-tiling |
-| Editor | 10 | Views, selections, actions, editor config |
-| Project | 6 | Project and world management |
-| Image | 6 | Image layers and tileset images |
-| Export | 6 | Multi-format export |
-| Analysis | 8 | Validation, reports, diagnostics |
-| **Total** | **122** | |
+| Category | Tools | In `--lite` |
+|----------|------:|:-----------:|
+| Map | 14 | yes |
+| Layer | 9 | yes |
+| Tile | 8 | yes |
+| Tileset | 10 | yes |
+| Object | 6 | yes |
+| Property | 7 | yes |
+| Editor | 9 | yes |
+| Terrain | 7 | |
+| Project / files | 8 | |
+| Image | 7 | |
+| Export | 7 | |
+| Analysis | 5 | |
+| Smart Tiles | 6 | |
+| Wang placement | 2 | |
+| **Total** | **105** | **63** |
 
 ## Architecture
 
 ```
-AI Client (Claude Code, etc.)
-    ↕ stdio / MCP Protocol
-Node.js MCP Server
-    ↕ WebSocket
-Tiled JavaScript Extension (this repo)
-    ↕ Tiled Scripting API
+AI client (Claude Code, Cursor, ...)
+    ↕ stdio / MCP
+Node.js MCP server (paid package)
+    ↕ loopback HTTP long-poll (127.0.0.1, ports 6520-6524)
+Tiled JavaScript extension (this repo: extension/tiled_mcp_pro.js)
+    ↕ Tiled scripting API
 Tiled Map Editor
 ```
 
-## Installation
+The server rejects browser-origin and non-loopback requests and sends nothing to the internet.
 
-### Free Version (Extension Only)
+## This repository
 
-This repository contains the Tiled JavaScript extension. To use it, you need the MCP server component.
+This repository contains only the Tiled extension (`extension/tiled_mcp_pro.js`). It does nothing on its own: it needs the MCP server, which is in the full package.
 
-1. Download or clone this repository
-2. Copy the `extension/` folder to your Tiled extensions directory:
-   - **Windows**: `C:\Users\<username>\AppData\Local\Tiled\extensions\tiled-mcp-pro\`
-   - **macOS/Linux**: `~/.tiled/extensions/tiled-mcp-pro/`
-3. Restart Tiled
+To install the extension by hand, copy `tiled_mcp_pro.js` (only that file) into a folder under Tiled's extensions directory and restart Tiled:
 
-### Full Version (Extension + Server)
+- **Windows**: `%LOCALAPPDATA%\Tiled\extensions\tiled-mcp-pro\`
+- **macOS** (untested): `~/Library/Preferences/Tiled/extensions/tiled-mcp-pro/`
+- **Linux** (untested): `~/.config/tiled/extensions/tiled-mcp-pro/`
 
-Get the complete package with the MCP server at:
+Tiled shows its extensions folder in *Edit > Preferences > Plugins*.
 
-**[Buy Me a Coffee](https://buymeacoffee.com/)** (coming soon)
+## Full version (extension + server)
 
-## Related Projects
+**https://y1uda.itch.io/tiled-mcp-pro**: $10 one-time, free updates. It includes the MCP server, install scripts and the setup guide.
 
-- [Godot MCP Pro](https://godot-mcp.abyo.net/) — AI-powered Godot development (163 tools)
-- [Aseprite MCP Pro](https://aseprite-mcp-pro.abyo.net/) — AI-powered pixel art creation (96 tools)
+## Related projects
+
+- [Godot MCP Pro](https://godot-mcp.abyo.net/): AI control for Godot 4
+- [Aseprite MCP Pro](https://aseprite-mcp.abyo.net/): AI control for Aseprite
+- [MCP Pro for Painter](https://painter-mcp.abyo.net/): AI control for Substance 3D Painter
+- [MCP Pro for Designer](https://designer-mcp.abyo.net/): AI control for Substance 3D Designer
+
+Tiled is free and open-source software by Thorbjørn Lindeijer and contributors. Tiled MCP Pro is an independent tool and is not affiliated with the Tiled project.
 
 ## License
 
-MIT
+MIT (this extension repository)
