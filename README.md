@@ -2,7 +2,7 @@
 
 AI-powered map creation with the Tiled Map Editor via the Model Context Protocol.
 
-**105 tools** across **14 categories** (63 in `--lite` mode) for maps, layers, tiles, tilesets, objects, custom properties, Wang terrain placement, Smart Tiles auto-tiling, map rendering and export. Verified on **Tiled 1.12.2** (Windows 11); Tiled 1.11 or later required.
+**105 tools** across **14 categories** (63 in `--lite` mode) for maps, layers, tiles, tilesets, objects, custom properties, Wang terrain placement, Smart Tiles auto-tiling, map rendering and export. Version 1.1.2 is verified on **Tiled 1.12.2** (Windows 11 and macOS); 1.1.1 was also verified on Linux (Ubuntu). Tiled 1.11 or later required.
 
 - Website and guides: https://tiled-mcp-pro.abyo.net/
 - Get the full package (extension + MCP server, $10 one-time): https://y1uda.itch.io/tiled-mcp-pro
@@ -52,14 +52,18 @@ This repository contains only the Tiled extension (`extension/tiled_mcp_pro.js`)
 To install the extension by hand, copy `tiled_mcp_pro.js` (only that file) into a folder under Tiled's extensions directory and restart Tiled:
 
 - **Windows**: `%LOCALAPPDATA%\Tiled\extensions\tiled-mcp-pro\`
-- **macOS** (untested): `~/Library/Preferences/Tiled/extensions/tiled-mcp-pro/`
-- **Linux** (untested): `~/.config/tiled/extensions/tiled-mcp-pro/`
+- **macOS**: `~/Library/Preferences/Tiled/extensions/tiled-mcp-pro/`
+- **Linux** (1.1.2 untested): `~/.config/tiled/extensions/tiled-mcp-pro/`
 
 Tiled shows its extensions folder in *Edit > Preferences > Plugins*.
+
+Update the extension and the server together. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Full version (extension + server)
 
 **https://y1uda.itch.io/tiled-mcp-pro**: $10 one-time, free updates. It includes the MCP server, install scripts and the setup guide.
+
+It is also on [BOOTH](https://abyo-software.booth.pm/items/9326309) (¥1,500).
 
 ## Related projects
 

@@ -22,7 +22,7 @@
 
 // CRITICAL: __filename is deleted after module evaluation.
 // Must capture at top level immediately.
-var EXTENSION_VERSION = "1.1.0";
+var EXTENSION_VERSION = "1.1.2";
 
 var EXTENSION_FILE = (typeof __filename !== "undefined") ? __filename : "";
 var EXTENSION_DIR = (function() {
@@ -66,6 +66,40 @@ CommandRouter.prototype.hasMethod = function(method) {
 // ══════════════════════════════════════════════════════════════════════════
 // Shared Helpers
 // ══════════════════════════════════════════════════════════════════════════
+
+// Things the caller must know although the command worked. processCommand
+// adds them to the answer as `warnings`.
+var _warnings = [];
+
+function warn(text) {
+  if (_warnings.indexOf(text) < 0) _warnings.push(text);
+}
+
+// What was read from files during the current command; emptied before the next one.
+var _fileCache = {};
+
+function readCached(path) {
+  if (!_fileCache[path]) {
+    var entry = { text: "" };
+    try {
+      var file = new TextFile(path, TextFile.ReadOnly);
+      entry.text = file.readAll();
+      file.close();
+    } catch (e) {
+      // no file, or not readable
+    }
+    _fileCache[path] = entry;
+  }
+  return _fileCache[path];
+}
+
+// Name of the tileset changed by the last edit (tilesets have their own undo
+// history), or null when the last edit was to the map.
+var _lastTilesetEdit = null;
+
+function tilesetEdited(ts) {
+  _lastTilesetEdit = { name: ts.name, map: tiled.activeAsset };
+}
 
 function requireMap() {
   var asset = tiled.activeAsset;
@@ -168,7 +202,12 @@ function plainValue(v, depth) {
     }
     if (v.id !== undefined && Object.keys(v).length === 1) return { type: "object", id: v.id };
     if (v.typeName !== undefined && v.value !== undefined) {
-      return { type: v.typeName, value: plainValue(v.value, depth + 1) };
+      var typed = { type: v.typeName, value: plainValue(v.value, depth + 1) };
+      var enumType = projectType(v.typeName);
+      if (enumType && enumType.type === "enum" && !enumType.valuesAsFlags && enumType.values[v.value] !== undefined) {
+        typed.name = enumType.values[v.value];
+      }
+      return typed;
     }
     var out = {};
     var keys = Object.keys(v);
@@ -191,6 +230,8 @@ function isQObject(v) {
 function runMacro(asset, label, fn) {
   var error = null;
   var result;
+  _lastTilesetEdit = null;
+  if (asset.isTileset) tilesetEdited(asset);
   asset.macro(label, function () {
     try {
       result = fn();
@@ -211,22 +252,251 @@ function propertiesToPlain(props) {
   return out;
 }
 
-/** Normalize a path for comparisons (slashes, case on Windows). */
-function normPath(p) {
+/** A path with forward slashes and without links; the case is kept. */
+function plainPath(p) {
   if (!p) return "";
   var s = String(p).replace(/\\/g, "/");
-  if (typeof FileInfo !== "undefined" && FileInfo.cleanPath) s = FileInfo.cleanPath(s);
-  if (tiled.platform === "windows") s = s.toLowerCase();
+  if (typeof FileInfo !== "undefined") {
+    if (FileInfo.cleanPath) s = FileInfo.cleanPath(s);
+    // Empty for a file that does not exist.
+    if (FileInfo.canonicalPath) s = FileInfo.canonicalPath(s) || s;
+  }
   return s;
 }
 
+/** Windows: whether two paths that differ in case only are one file. A folder can be set to tell such names apart. */
+function sameButForCase(a, b) {
+  var partsA = a.split("/"), partsB = b.split("/");
+  // The drive, or the server and its share, never tell case apart.
+  for (var i = a.indexOf("//") === 0 ? 4 : 1; i < partsA.length; i++) {
+    if (partsA[i] === partsB[i]) continue;
+    // Both names must lead to the one entry that the folder has for them; it may be spelled in a third way.
+    var found = File.directoryEntries(partsA.slice(0, i).join("/") + "/", File.AllEntries | File.Hidden | File.System)
+      .filter(function (name) { return name.toLowerCase() === partsA[i].toLowerCase(); });
+    if (found.length !== 1 || !File.exists(partsA.slice(0, i + 1).join("/")) || !File.exists(partsB.slice(0, i + 1).join("/"))) return false;
+  }
+  return true;
+}
+
+/**
+ * Whether two paths lead to the same file. On Windows canonicalPath does not
+ * follow junctions and SUBST drives, so with equal file names look whether a
+ * file made in one folder shows up in the other.
+ */
+function sameFile(a, b) {
+  a = plainPath(a);
+  b = plainPath(b);
+  if (a === b) return true;
+  if (tiled.platform !== "windows") return false;
+  if (a.toLowerCase() === b.toLowerCase()) return sameButForCase(a, b);
+  var nameA = a.split("/").pop(), nameB = b.split("/").pop();
+  if (!nameA || nameA.toLowerCase() !== nameB.toLowerCase() || !File.exists(a) || !File.exists(b)) return false;
+  var mark = "tiled-mcp-pro-" + Date.now() + "-" + Math.floor(Math.random() * 1e9) + ".tmp";
+  var made = a.slice(0, -nameA.length) + mark;
+  try {
+    var file = new TextFile(made, TextFile.WriteOnly);
+    file.commit();
+    // Names that differ in case are one file only where the folder ignores case.
+    return File.exists(b.slice(0, -nameB.length) + (nameA === nameB ? mark : mark.toUpperCase()));
+  } catch (e) {
+    return false; // folder not writable
+  } finally {
+    try {
+      if (File.exists(made)) File.remove(made);
+    } catch (e) {
+      // still in use, e.g. by a virus scanner
+    }
+  }
+}
+
 function findOpenAsset(path) {
-  var wanted = normPath(path);
   var assets = tiled.openAssets;
   for (var i = 0; i < assets.length; i++) {
-    if (normPath(assets[i].fileName) === wanted) return assets[i];
+    if (plainPath(assets[i].fileName) === plainPath(path)) return assets[i];
+  }
+  for (var j = 0; j < assets.length; j++) {
+    if (assets[j].fileName && sameFile(assets[j].fileName, path)) return assets[j];
   }
   return null;
+}
+
+/** Unsaved changes, including those in embedded tilesets (Tiled keeps them apart). */
+function isModified(asset) {
+  if (asset.modified) return true;
+  if (!asset.isTileMap) return false;
+  return asset.tilesets.some(function (ts) { return !ts.fileName && ts.modified; });
+}
+
+/** Refuse to write over a file that is open in another tab with unsaved changes. */
+function checkNotOpenModified(filePath, except) {
+  var open = findOpenAsset(filePath);
+  if (open && open !== except && isModified(open)) {
+    throw new Error(filePath + " is open in Tiled with unsaved changes. Save or close it first, or use another path");
+  }
+}
+
+/** Files that the map refers to but that do not exist. */
+function missingFiles(map) {
+  var missing = [];
+  function check(path, category, owner) {
+    if (path && !File.exists(path)) {
+      missing.push({ path: path, category: category, message: owner + " refers to a missing file: " + path });
+    }
+  }
+  map.tilesets.forEach(function (ts) {
+    if (ts.fileName && !File.exists(ts.fileName)) {
+      check(ts.fileName, "missing_tileset", "Tileset '" + ts.name + "'");
+    } else if (!ts.isCollection) {
+      check(ts.imageFileName, "missing_image", "Tileset '" + ts.name + "'");
+    } else {
+      ts.tiles.slice(0, 2000).forEach(function (tile) {
+        check(tile.imageFileName, "missing_image", "Tile " + tile.id + " of tileset '" + ts.name + "'");
+      });
+    }
+  });
+  eachLayer(map, function (layer) {
+    if (layer.isImageLayer) check(layer.imageFileName, "missing_image", "Image layer '" + layer.name + "'");
+  });
+  return missing;
+}
+
+/** Custom types named in a file that the open project does not define. */
+function unknownTypes(path) {
+  if (!path || !File.exists(path)) return [];
+  var text = "";
+  try {
+    var file = new TextFile(path, TextFile.ReadOnly);
+    text = file.readAll();
+    file.close();
+  } catch (e) {
+    return [];
+  }
+  var names = [], re = /propertytype"?[=:]\s*"([^"]+)"/g, match;
+  while ((match = re.exec(text))) if (names.indexOf(match[1]) < 0) names.push(match[1]);
+  return names.filter(function (name) { return !projectType(name); });
+}
+
+/** Tiled drops the names of types it does not know, and saving then drops them from the file. */
+function warnUnknownTypes(asset) {
+  var names = unknownTypes(asset.fileName);
+  if (asset.isTileMap) asset.tilesets.forEach(function (ts) {
+    unknownTypes(ts.fileName).forEach(function (name) { if (names.indexOf(name) < 0) names.push(name); });
+  });
+  if (names.length) {
+    warn("Custom types not defined in the open project: " + names.join(", ") +
+      ". Saving now would remove them from the file. Before saving, have the right project opened in Tiled (File > Open File or Project) and open this file again");
+  }
+}
+
+/** Run save() for an asset and say which custom types the written file has lost. */
+function saveKeepingTypes(asset, target, save) {
+  var before = unknownTypes(asset.fileName);
+  save();
+  if (!before.length) return;
+  var after = unknownTypes(target);
+  var lost = before.filter(function (name) { return after.indexOf(name) < 0; });
+  if (lost.length) {
+    warn("These custom types are no longer in " + target + ", because the open project does not define them: " +
+      lost.join(", ") + ". Their values were kept as plain values. Restore the file from a backup to get the types back");
+  }
+}
+
+function saveAsset(asset, hint) {
+  saveKeepingTypes(asset, asset.fileName, function () {
+    if (!asset.save()) throw new Error("Saving " + asset.fileName + " failed" + (hint || ""));
+  });
+}
+
+function warnMissingFiles(asset) {
+  if (!asset || !asset.isTileMap) return;
+  var missing = missingFiles(asset);
+  if (missing.length) {
+    warn("Missing files: " + missing.slice(0, 10).map(function (m) { return m.path; }).join(", ") +
+      (missing.length > 10 ? " and " + (missing.length - 10) + " more" : "") +
+      ". Their tiles or images cannot be shown or placed until the paths are fixed");
+  }
+}
+
+// ── Cells ────────────────────────────────────────────────────────────────
+
+function inMap(map, x, y) {
+  return map.infinite || (x >= 0 && y >= 0 && x < map.width && y < map.height);
+}
+
+/** Cells to visit in a tile layer: the map, or on infinite maps the area that holds tiles. */
+function layerBounds(map, layer) {
+  if (!map.infinite) return { x: 0, y: 0, width: map.width, height: map.height };
+  var r = layer.region().boundingRect;
+  return { x: r.x, y: r.y, width: r.width, height: r.height };
+}
+
+function unionBounds(a, b) {
+  if (!a.width || !a.height) return b;
+  if (!b.width || !b.height) return a;
+  var x = Math.min(a.x, b.x), y = Math.min(a.y, b.y);
+  return {
+    x: x, y: y,
+    width: Math.max(a.x + a.width, b.x + b.width) - x,
+    height: Math.max(a.y + a.height, b.y + b.height) - y
+  };
+}
+
+/** Call fn(x, y) for every non-empty cell of a tile layer. */
+function eachTile(map, layer, fn) {
+  // Tiles of an infinite map can lie far apart, so visit only the filled parts.
+  var rects = map.infinite ? layer.region().rects : [layerBounds(map, layer)];
+  rects.forEach(function (b) {
+    for (var y = b.y; y < b.y + b.height; y++) {
+      for (var x = b.x; x < b.x + b.width; x++) {
+        var cell = layer.cellAt(x, y);
+        if (cell && cell.tileId !== -1) fn(x, y, cell);
+      }
+    }
+  });
+}
+
+/** Refuse to go through every cell of an area that would block Tiled for minutes. */
+function checkArea(map, area) {
+  if (map.infinite && area.width * area.height > 4000000) {
+    throw new Error("The tiles are spread over " + area.width + "x" + area.height + " cells of this infinite map, too many to go through");
+  }
+  return area;
+}
+
+function countTiles(map) {
+  var n = 0;
+  eachLayer(map, function (layer) {
+    if (layer.isTileLayer) layer.region().rects.forEach(function (r) { n += r.width * r.height; });
+  });
+  return n;
+}
+
+/** Tell the caller about cells outside the map; refuse when nothing is inside. */
+function checkCellsInside(map, inside, total) {
+  if (inside === total) return;
+  var size = map.width + "x" + map.height;
+  if (inside === 0) throw new Error("All " + total + " cells are outside the map (" + size + "); nothing was changed");
+  warn((total - inside) + " of " + total + " cells are outside the map (" + size + ") and were skipped");
+}
+
+/** Part of a rectangle that lies inside the map. */
+function clipToMap(map, x, y, width, height) {
+  if (map.infinite) return { x: x, y: y, width: width, height: height };
+  var x0 = Math.max(0, x), y0 = Math.max(0, y);
+  var w = Math.max(0, Math.min(map.width, x + width) - x0);
+  var h = Math.max(0, Math.min(map.height, y + height) - y0);
+  checkCellsInside(map, w * h, width * height);
+  return { x: x0, y: y0, width: w, height: h };
+}
+
+/** Identity of the tile at a cell: tileset, id and flip flags ("" when empty). */
+function cellKey(layer, x, y) {
+  var tile = layer.tileAt(x, y);
+  if (!tile) {
+    var cell = layer.cellAt(x, y);
+    return cell && cell.tileId !== -1 ? "?#" + cell.tileId : "";
+  }
+  return tile.tileset.name + "#" + tile.id + "#" + layer.flagsAt(x, y);
 }
 
 /** Make sure the folder for `filePath` exists. */
@@ -290,19 +560,68 @@ function requireWangSet(tileset, name) {
   return ws;
 }
 
-function findLayer(map, name) {
-  function search(parent) {
+/** Call fn(layer, path) for every layer, group children included. */
+function eachLayer(map, fn) {
+  function walk(parent, prefix) {
     for (var i = 0; i < parent.layerCount; i++) {
       var layer = parent.layerAt(i);
-      if (layer.name === name) return layer;
-      if (layer.isGroupLayer) {
-        var found = search(layer);
-        if (found) return found;
-      }
+      fn(layer, prefix + layer.name);
+      if (layer.isGroupLayer) walk(layer, prefix + layer.name + "/");
     }
-    return null;
   }
-  return search(map);
+  walk(map, "");
+}
+
+/**
+ * Layers that `name` can mean, best first: the one of that name outside the
+ * groups, then those of that name inside groups, then those with that path.
+ */
+function layersFor(map, name) {
+  var root = [], inGroup = [], byPath = [];
+  eachLayer(map, function (layer, path) {
+    if (layer.name === name) (path === name ? root : inGroup).push({ layer: layer, path: path });
+    else if (path === name) byPath.push({ layer: layer, path: path });
+  });
+  return root.concat(inGroup, byPath);
+}
+
+/** Layer by name, or by path ("Group/Layer"). */
+function findLayer(map, name) {
+  var found = layersFor(map, name)[0];
+  return found ? found.layer : null;
+}
+
+/** "'Floor' in 'G'", which a path alone does not say when names contain slashes. */
+function layerPlace(found) {
+  if (found.path === found.layer.name) return "'" + found.layer.name + "' outside the groups";
+  var group = found.path.substring(0, found.path.length - found.layer.name.length - 1);
+  return "'" + found.layer.name + "' in " + (group ? "'" + group + "'" : "a group without a name");
+}
+
+function warnSameName(map, name) {
+  var found = layersFor(map, name);
+  if (found.length < 2) return;
+  // Paths can change with the call that this warning is for, so none is named here.
+  var names = {}, firstAt = {};
+  eachLayer(map, function (layer, path) {
+    names["$" + layer.name] = true;
+    if (!firstAt["$" + path]) firstAt["$" + path] = layer;
+  });
+  var byPath = found.slice(1).some(function (f) { return !names["$" + f.path] && firstAt["$" + f.path] === f.layer; });
+  warn("'" + name + "' can mean " + found.length + " layers (" + found.slice(0, 5).map(layerPlace).join(", ") +
+    (found.length > 5 ? ", ..." : "") + "); used " + layerPlace(found[0]) + ". " + (byPath
+      ? "Address a layer inside a group by its path, such as 'Group/Layer', or rename one"
+      : "Rename one to tell them apart"));
+}
+
+/** Say how to address a layer whose new name also means another layer. */
+function warnNameTaken(map, layer) {
+  if (layersFor(map, layer.name).length < 2) return;
+  var path;
+  eachLayer(map, function (l, p) { if (l === layer) path = p; });
+  warn("'" + layer.name + "' already means another layer. " + (path !== layer.name && findLayer(map, path) === layer
+    ? "Address this one as '" + path + "'"
+    : "Tools that take a layer name use only one of them; rename one"));
 }
 
 function findLayerIndex(map, name) {
@@ -333,6 +652,7 @@ function requireLayer(map, name) {
   if (!name) throw new Error("layer name is required");
   var layer = findLayer(map, name);
   if (!layer) throw layerNotFound(map, name);
+  warnSameName(map, name);
   return layer;
 }
 
@@ -366,13 +686,11 @@ function indexInParent(parent, layer) {
 function insertNewLayer(map, layer, parentName, aboveName) {
   var parent = map;
   if (parentName) {
-    parent = findLayer(map, parentName);
-    if (!parent) throw layerNotFound(map, parentName);
+    parent = requireLayer(map, parentName);
     if (!parent.isGroupLayer) throw new Error("Parent layer is not a group layer: " + parentName);
   }
   if (aboveName) {
-    var sibling = findLayer(map, aboveName);
-    if (!sibling) throw layerNotFound(map, aboveName);
+    var sibling = requireLayer(map, aboveName);
     var siblingParent = findParentOf(map, sibling);
     if (siblingParent !== parent && parentName) {
       throw new Error("Layer '" + aboveName + "' is not inside group '" + parentName + "'");
@@ -385,17 +703,13 @@ function insertNewLayer(map, layer, parentName, aboveName) {
 }
 
 function requireTileLayer(map, name) {
-  if (!name) throw new Error("layer name is required");
-  var layer = findLayer(map, name);
-  if (!layer) throw layerNotFound(map, name);
+  var layer = requireLayer(map, name);
   if (!layer.isTileLayer) throw new Error("Layer is not a tile layer: " + name);
   return layer;
 }
 
 function requireObjectLayer(map, name) {
-  if (!name) throw new Error("layer name is required");
-  var layer = findLayer(map, name);
-  if (!layer) throw layerNotFound(map, name);
+  var layer = requireLayer(map, name);
   if (!layer.isObjectLayer) throw new Error("Layer is not an object layer: " + name);
   return layer;
 }
@@ -413,6 +727,11 @@ function requireTileset(map, name) {
   if (!ts) {
     var names = map.tilesets.map(function (t) { return t.name; });
     throw new Error("Tileset not found: " + name + ". Tilesets in this map: " + (names.join(", ") || "(none)"));
+  }
+  var sameName = map.tilesets.filter(function (t) { return t.name === name; }).length;
+  if (sameName > 1) {
+    warn("There are " + sameName + " tilesets named '" + name + "'; used the first (" +
+      (ts.fileName || "embedded") + ")");
   }
   return ts;
 }
@@ -520,6 +839,8 @@ function describeObject(obj) {
   if (obj.tile) {
     info.tileId = obj.tile.id;
     info.tileset = obj.tile.tileset ? obj.tile.tileset.name : null;
+    if (obj.tileFlippedHorizontally) info.tileFlippedHorizontally = true;
+    if (obj.tileFlippedVertically) info.tileFlippedVertically = true;
   }
 
   return info;
@@ -601,8 +922,7 @@ function resolveTarget(map, params) {
   }
 
   // Try as a layer name directly (convenience)
-  var directLayer = findLayer(map, target);
-  if (directLayer) return directLayer;
+  if (findLayer(map, target)) return requireLayer(map, target);
 
   throw new Error(
     "Invalid target: " + target +
@@ -610,11 +930,448 @@ function resolveTarget(map, params) {
   );
 }
 
+// ── Custom property types ────────────────────────────────────────────────
+
+/** Custom type (enum or class) of the open project, by name. */
+function projectType(name) {
+  try {
+    var entry = readCached(tiled.project.fileName || tiled.projectFilePath);
+    if (!entry.types) entry.types = JSON.parse(entry.text).propertyTypes || [];
+    for (var i = 0; i < entry.types.length; i++) if (entry.types[i].name === name) return entry.types[i];
+  } catch (e) {
+    // no project, or not readable
+  }
+  return null;
+}
+
+function toBool(value) {
+  if (typeof value !== "string") return !!value;
+  var v = value.trim().toLowerCase();
+  if (v === "true" || v === "yes" || v === "on" || v === "1") return true;
+  if (v === "false" || v === "no" || v === "off" || v === "0") return false;
+  return null;
+}
+
+function toColor(value) {
+  var s = String(value).trim();
+  var color = tiled.color(s);
+  var valid = s === "" || /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(s) ||
+    s.toLowerCase() === "black" || color.toString() !== "#000000";
+  return valid ? color : null;
+}
+
+function toNumber(value) {
+  if (typeof value === "string" && value.trim() === "") return NaN;
+  return Number(value);
+}
+
+// Property types in maps and tilesets as Tiled would write them now:
+// [{ asset, dir, items }]. Emptied together with _fileCache.
+var _written = [];
+
+/** Let Tiled write a map or tileset to a temporary file: { dir, text }. */
+function writeTemporary(asset) {
+  // Formats that Tiled always has; JSON is a plugin that can be switched off.
+  var format = asset.isTileset ? tiled.tilesetFormat("tsx") : tiled.mapFormat("tmx");
+  var env = new Process();
+  var dirs = ["TEMP", "TMP"].map(function (name) { return env.getEnv(name); });
+  if (tiled.platform === "windows") dirs.push(env.getEnv("TMPDIR"));
+  else dirs = [env.getEnv("TMPDIR")].concat(dirs, "/tmp", "/var/tmp");
+  var problem = "no temporary folder";
+  for (var i = 0; i < dirs.length; i++) {
+    if (!dirs[i]) continue;
+    var dir = dirs[i].replace(/\\/g, "/").replace(/\/$/, "");
+    var path = dir + "/tiled-mcp-pro-" + Date.now() + "-" + Math.floor(Math.random() * 1e9) + ".tmp";
+    try {
+      var error = format.write(asset, path);
+      if (error) throw new Error(error);
+      var file = new TextFile(path, TextFile.ReadOnly);
+      var text = file.readAll();
+      file.close();
+      return { dir: dir, text: text };
+    } catch (e) {
+      problem = e.message || String(e);
+    } finally {
+      try {
+        if (File.exists(path)) File.remove(path);
+      } catch (e2) {
+        // still in use, e.g. by a virus scanner
+      }
+    }
+  }
+  throw new Error(problem);
+}
+
+/**
+ * Types of all custom properties in a TMX, TSX or TX file:
+ * { "map" | "layer<id>" | "object<id>" | "tileset<n>" | "tile<n>/<id>" | "template": { types: { $name: type }, template } }
+ */
+function typesInXml(text) {
+  function unescaped(value) {
+    return value.replace(/&#(\d+);/g, function (_, n) { return String.fromCharCode(n); }).replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+  }
+  function attributes(tag) {
+    var all = {}, one = /\s([^\s=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g, m;
+    while ((m = one.exec(tag))) all[m[1]] = unescaped(m[2] === undefined ? m[3] : m[2]);
+    return all;
+  }
+
+  // Template files may be edited by hand.
+  text = text.replace(/<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>/g, "");
+  // Tile and image data can be large and holds no properties.
+  var parts = [], at = 0, from;
+  while ((from = text.indexOf("<data", at)) >= 0) {
+    parts.push(text.substring(at, from));
+    at = text.indexOf(">", from) + 1;
+    if (!at) throw new Error("incomplete file");
+    if (text.charAt(at - 2) === "/") continue; // <data encoding="csv"/>: an empty layer of an infinite map
+    at = text.indexOf("</data>", at);
+    at = at < 0 ? text.length : at + 7;
+  }
+  parts.push(text.substring(at));
+  text = parts.join("");
+
+  var items = {}, open = [], tilesets = 0;
+  var tags = /<(\/?)([\w:-]+)((?:[^>"']|"[^"]*"|'[^']*')*)>/g, m;
+  while ((m = tags.exec(text))) {
+    if (m[1]) {
+      open.pop();
+      continue;
+    }
+    var tag = m[2], has = attributes(m[3]), parent = open[open.length - 1] || {}, element = { tag: tag, parent: parent, types: {} }, key = "";
+    if (tag === "property") {
+      parent.parent.types["$" + has.name] = has.type || "string";
+    } else if (tag === "map") {
+      key = "map";
+    } else if (tag === "tileset") {
+      element.n = tilesets++;
+      key = "tileset" + element.n;
+    } else if (tag === "tile" && parent.tag === "tileset") {
+      key = "tile" + parent.n + "/" + has.id;
+    } else if (/^(layer|objectgroup|imagelayer|group)$/.test(tag) && parent.tag !== "tile") {
+      key = "layer" + has.id;
+    } else if (tag === "object" && parent.tag === "template") {
+      key = "template";
+    } else if (tag === "object" && (parent.parent || {}).tag !== "tile") { // not a collision shape
+      key = "object" + has.id;
+      element.template = has.template;
+    }
+    if (key) items[key] = element;
+    if (!/\/$/.test(m[3])) open.push(element);
+  }
+  return items;
+}
+
+/** What Tiled would write now for the asset that holds the element; with `known` only when already looked up. */
+function writtenFor(map, element, known) {
+  var ts = element.isTileset ? element : element.tileset;
+  var asset = ts && ts.fileName ? ts : map;
+  var entry = null;
+  for (var i = 0; i < _written.length && !entry; i++) if (_written[i].asset === asset) entry = _written[i];
+  if (!entry && known) return null;
+  if (!entry) {
+    entry = { asset: asset };
+    _written.push(entry);
+    try {
+      var written = writeTemporary(asset);
+      entry.dir = written.dir;
+      entry.items = typesInXml(written.text);
+    } catch (e) {
+      entry.error = e; // do not write a large asset again for each property
+    }
+  }
+  if (entry.error && !known) throw entry.error;
+  return entry.error ? null : entry;
+}
+
+function writtenKey(map, element) {
+  if (element.isTileMap) return "map";
+  var ts = element.isTileset ? element : element.tileset;
+  if (ts) {
+    var n = ts.fileName ? 0 : map.tilesets.indexOf(ts);
+    return ts === element ? "tileset" + n : "tile" + n + "/" + element.id;
+  }
+  return (isLayer(element) ? "layer" : "object") + element.id;
+}
+
+function setNumber(map, element, name, value, type) {
+  if (type === "float") element.setFloatProperty(name, value);
+  else element.setProperty(name, value);
+  var written = writtenFor(map, element, true);
+  if (!written) return;
+  var key = writtenKey(map, element);
+  if (!written.items[key]) written.items[key] = { types: {} };
+  written.items[key].types["$" + name] = type;
+}
+
+function isLayer(element) {
+  return !!(element.isTileLayer || element.isObjectLayer || element.isGroupLayer || element.isImageLayer);
+}
+
+/**
+ * "int" or "float" for a whole-number property. The scripting API returns 2
+ * for both int 2 and float 2, a file tells them apart.
+ */
+function numberType(map, element, name) {
+  if (element.property(name) === undefined) return inheritedNumberType(map, element, name);
+  var reason = "";
+  try {
+    var item = writtenFor(map, element).items[writtenKey(map, element)];
+    if (item && item.types["$" + name]) return item.types["$" + name];
+  } catch (e) {
+    reason = " (" + (e.message || e) + ")";
+  }
+  throw new Error("Cannot tell whether property '" + name + "' is an int or a float" + reason + ". Pass type");
+}
+
+/** The same for a value that comes from the template, tile or class of the element, in this order. */
+function inheritedNumberType(map, element, name) {
+  var isObject = !element.isTileMap && !element.isTileset && !element.tileset && !isLayer(element);
+  function known(type) { return type === "int" || type === "float" ? type : null; }
+
+  var inTemplate = isObject && element.id ? templatePropertyType(map, element, name) : undefined;
+  if (known(inTemplate)) return inTemplate;
+
+  var tile = isObject && element.tile, type = null;
+  if (tile && tile.property(name) !== undefined) {
+    if (inTemplate === undefined) return numberType(map, tile, name);
+    try {
+      type = known(numberType(map, tile, name));
+    } catch (e) {
+      // not known either
+    }
+  } else {
+    var cls = projectType(element.className || (tile && tile.className));
+    var member = ((cls && cls.members) || []).filter(function (m) { return m.name === name; })[0];
+    type = known(member && member.type);
+    if (type && inTemplate === undefined) return type;
+  }
+  type = type || "int";
+  warn("Property '" + name + "' was inherited, and it is not known for certain whether as int or float; took it for " + type +
+    ". Pass type to choose");
+  return type;
+}
+
+/** Types in the object of a JSON template; older files keep them in "propertytypes". */
+function typesInJsonTemplate(text) {
+  var object = JSON.parse(text).object, types = {}, list = object.properties || [];
+  if (Array.isArray(list)) list.forEach(function (p) { types["$" + p.name] = p.type || "string"; });
+  else Object.keys(list).forEach(function (name) { types["$" + name] = (object.propertytypes || {})[name] || "string"; });
+  return types;
+}
+
+/** Type in the template of an object; undefined when the template does not set it, null when that is not known. */
+function templatePropertyType(map, object, name) {
+  try {
+    var written = writtenFor(map, object);
+    var item = written.items[writtenKey(map, object)];
+    if (!item || !item.template) return undefined;
+    var path = /^([a-z]:|\/)/i.test(item.template) ? item.template : FileInfo.cleanPath(written.dir + "/" + item.template);
+    var entry = readCached(path);
+    if (!entry.template) {
+      entry.template = {}; // stays without types when the file cannot be read
+      entry.template.types = /^\s*\{/.test(entry.text) ? typesInJsonTemplate(entry.text) : typesInXml(entry.text).template.types;
+    }
+    return entry.template.types ? entry.template.types["$" + name] : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+/** The type `name` already has on the element ("" when it is new). */
+function existingType(map, element, name) {
+  var cur = element.property(name);
+  if (cur === undefined) cur = element.resolvedProperty(name);
+  if (cur === undefined || cur === null) return "";
+  if (typeof cur === "boolean") return "bool";
+  if (typeof cur === "string") return "string";
+  if (typeof cur === "number") {
+    return cur !== Math.floor(cur) ? "float" : numberType(map, element, name);
+  }
+  if (cur.typeName !== undefined) return "custom:" + cur.typeName;
+  if (cur.localFile !== undefined) return "file";
+  if (isQObject(cur) || cur.id !== undefined) return "object";
+  return String(cur).charAt(0) === "#" ? "color" : "";
+}
+
+/** An enum or class value of a project type. */
+function customValue(typeName, name, value) {
+  var type = projectType(typeName);
+  if (type && type.type === "enum") {
+    var wanted = type.valuesAsFlags ? String(value).split(",") : [value];
+    wanted.forEach(function (v) {
+      var known = typeof value === "number"
+        ? value >= 0 && value === Math.floor(value) &&
+          value < (type.valuesAsFlags ? Math.pow(2, type.values.length) : type.values.length)
+        : type.values.indexOf(String(v)) >= 0 || (type.valuesAsFlags && v === "");
+      if (!known) {
+        throw new Error("'" + v + "' is not a value of the enum " + typeName + " of property '" + name +
+          "'. Use one of: " + type.values.join(", "));
+      }
+    });
+    return tiled.propertyValue(typeName, value);
+  }
+  throw new Error("Property '" + name + "' is a " + typeName + " value, which this tool cannot edit. " +
+    "Change it in Tiled, or pass type: \"string\" to replace it with plain text");
+}
+
+/**
+ * Check a value and return a function that sets it, so that several can be
+ * checked before the first is set. type: string, int, float, bool, color,
+ * file or object; without it an existing property keeps its type.
+ */
+function propertySetter(map, element, name, value, type) {
+  function fail(what) {
+    throw new Error("Property '" + name + "': " + JSON.stringify(value) + " is not a valid " + what);
+  }
+  function plain(v) {
+    return function () { element.setProperty(name, v); };
+  }
+
+  if (!type) {
+    var old = existingType(map, element, name);
+    if (old.indexOf("custom:") === 0) return plain(customValue(old.substring(7), name, value));
+    var n = toNumber(value);
+    var fits = old === "string" || old === "file" ||
+      (old === "int" && n === Math.floor(n)) || (old === "float" && isFinite(n)) ||
+      (old === "bool" && typeof value !== "number" && toBool(value) !== null) ||
+      (old === "color" && typeof value === "string" && toColor(value) !== null) ||
+      (old === "object" && n === Math.floor(n));
+    if (old && !fits) {
+      warn("Property '" + name + "' was of type " + old + "; " + JSON.stringify(value) +
+        " changed its type. Pass type to choose one");
+    } else if (old === "string" && typeof value !== "string") {
+      warn("Property '" + name + "' is text and stays text. Pass type to change that");
+    }
+    if (!old || !fits) {
+      if (typeof value !== "number") return plain(value);
+      return function () { setNumber(map, element, name, value, value === Math.floor(value) ? "int" : "float"); };
+    }
+    type = old;
+  }
+
+  switch (String(type).toLowerCase()) {
+    case "string":
+      return plain(String(value));
+    case "int":
+      var i = Math.round(toNumber(value));
+      if (!(i >= -2147483648 && i <= 2147483647)) fail("int (whole number from -2147483648 to 2147483647)");
+      return function () { setNumber(map, element, name, i, "int"); };
+    case "float":
+      var f = toNumber(value);
+      if (!isFinite(f)) fail("float");
+      return function () { setNumber(map, element, name, f, "float"); };
+    case "bool":
+      var b = toBool(value);
+      if (b === null) fail("bool; use true or false");
+      return plain(b);
+    case "color":
+      var color = toColor(value);
+      if (color === null) fail("color; use '#rrggbb' or '#aarrggbb'");
+      return function () { element.setColorProperty(name, color); };
+    case "file":
+      return plain(tiled.filePath(String(value)));
+    case "object":
+      var id = toNumber(value);
+      if (!(id >= 0) || id !== Math.floor(id)) fail("object id");
+      if (id > 0) {
+        var found = false;
+        eachLayer(map, function (l) { if (l.isObjectLayer && findObjectById(l, id)) found = true; });
+        if (!found) warn("Property '" + name + "' refers to object " + id + ", which is not in this map");
+      }
+      return plain(tiled.objectRef(id));
+    default:
+      throw new Error("Unknown property type: " + type + ". Use string, int, float, bool, color, file or object");
+  }
+}
+
+// ── Undo ─────────────────────────────────────────────────────────────────
+
+/** Everything about a map as text; null when it is too large to look at quickly. */
+function mapState(map) {
+  var parts = [map.width, map.height, map.tileWidth, map.tileHeight, map.orientation, map.renderOrder,
+    map.infinite, map.className, String(map.backgroundColor), JSON.stringify(propertiesToPlain(map.properties())),
+    map.tilesets.map(function (ts) { return ts.name + "|" + ts.fileName; }).join()];
+  var size = 0;
+  eachLayer(map, function (layer, path) {
+    parts.push(path, JSON.stringify(describeLayer(layer, 0)), JSON.stringify(propertiesToPlain(layer.properties())));
+    if (layer.isTileLayer) {
+      var b = layerBounds(map, layer);
+      size += b.width * b.height;
+      if (size > 250000) return; // also sparse infinite maps
+      eachTile(map, layer, function (x, y) { parts.push(x + "," + y + cellKey(layer, x, y)); });
+    } else if (layer.isObjectLayer) {
+      size += layer.objectCount * 20;
+      if (size > 250000) return;
+      layer.objects.forEach(function (o) {
+        parts.push(JSON.stringify(describeObject(o)), JSON.stringify(propertiesToPlain(o.properties())));
+      });
+    }
+  });
+  return size > 250000 ? null : parts.join("\n");
+}
+
+/** Run fn and tell whether it changed the map (undefined when the map is too large to tell). */
+function changesMap(map, fn) {
+  var before = mapState(map);
+  fn();
+  return before === null ? undefined : mapState(map) !== before;
+}
+
 // ══════════════════════════════════════════════════════════════════════════
 // Map Commands
 // ══════════════════════════════════════════════════════════════════════════
 
 function getMapCommands() {
+  /** External tilesets are files of their own: save them, or say that they are unsaved. */
+  function saveTilesets(map, save, result) {
+    var unsaved = map.tilesets.filter(function (ts) { return ts.fileName && ts.modified; });
+    if (!unsaved.length) return;
+    var names = unsaved.map(function (ts) { return ts.name; });
+    if (!save) {
+      result.unsavedTilesets = names;
+      warn("The map does not contain its external tilesets, and these have unsaved changes: " + names.join(", ") +
+        ". Call save_map with save_tilesets: true to save them too");
+      return;
+    }
+    unsaved.forEach(function (ts) {
+      saveKeepingTypes(ts, ts.fileName, function () {
+        if (!ts.save()) throw new Error("The map was saved, but saving the tileset " + ts.fileName + " failed");
+      });
+    });
+    result.savedTilesets = names;
+  }
+
+  /** Objects positioned outside the map (0 for orientations with other coordinates). */
+  function countObjects(map, onlyOutside) {
+    var unit = map.orientation === TileMap.Isometric ? map.tileHeight : map.tileWidth;
+    if (onlyOutside && map.orientation !== TileMap.Orthogonal && map.orientation !== TileMap.Isometric) return 0;
+    var n = 0;
+    eachLayer(map, function (layer) {
+      if (!layer.isObjectLayer) return;
+      n += onlyOutside ? layer.objects.filter(function (o) {
+        return o.x < 0 || o.y < 0 || o.x > map.width * unit || o.y > map.height * map.tileHeight;
+      }).length : layer.objectCount;
+    });
+    return n;
+  }
+
+  function undoOrRedo(what) {
+    var map = requireMap();
+    var tileset = _lastTilesetEdit && _lastTilesetEdit.map === map ? _lastTilesetEdit.name : null;
+    _lastTilesetEdit = null;
+    var changed = changesMap(map, function () { map[what](); });
+    if (changed === false) {
+      warn("Nothing changed: there was nothing to " + what + " in this map" +
+        (tileset ? ". The last edit was to tileset '" + tileset + "', which has its own undo history" : ""));
+    } else if (tileset && what === "undo") {
+      warn("The last edit was to tileset '" + tileset + "', which has its own undo history. " +
+        "This undid the map edit before it; redo_map brings that back");
+    }
+    return { success: true, changed: changed };
+  }
+
   return {
     get_map_info: function(_params) {
       var map = requireMap();
@@ -637,7 +1394,7 @@ function getMapCommands() {
       }
       var info = {
         fileName: map.fileName || null,
-        modified: map.modified,
+        modified: isModified(map),
         width: map.width,
         height: map.height,
         tileWidth: map.tileWidth,
@@ -679,7 +1436,11 @@ function getMapCommands() {
         if (File.exists(filePath) && !params.overwrite) {
           throw new Error("File already exists: " + filePath + " (pass overwrite: true to replace it)");
         }
+        // An open document would stay as it is and later save over the new file.
+        checkNotOpenModified(filePath);
+        var old = findOpenAsset(filePath);
         writeMapFile(map, filePath);
+        if (old) tiled.close(old);
         var opened = tiled.open(filePath);
         if (!opened) throw new Error("Map was written to " + filePath + " but could not be opened");
         return {
@@ -716,6 +1477,8 @@ function getMapCommands() {
       if (!asset) {
         throw new Error("Failed to open file: " + params.file_path);
       }
+      warnMissingFiles(asset);
+      warnUnknownTypes(asset);
       return {
         success: true,
         fileName: asset.fileName,
@@ -725,31 +1488,37 @@ function getMapCommands() {
 
     save_map: function(params) {
       var map = requireMap();
+      function finish(result) {
+        saveTilesets(map, params.save_tilesets, result);
+        return result;
+      }
       if (params.file_path) {
         var target = params.file_path;
-        var sameFile = map.fileName && normPath(map.fileName) === normPath(target);
-        if (sameFile) {
-          if (!map.save()) throw new Error("Saving " + map.fileName + " failed");
-          return { success: true, fileName: map.fileName };
+        if (map.fileName && sameFile(map.fileName, target)) {
+          saveAsset(map);
+          return finish({ success: true, fileName: map.fileName });
         }
-        writeMapFile(map, target);
+        checkNotOpenModified(target, map);
+        if (File.exists(target)) warn("The file already existed and was replaced: " + target);
+        saveKeepingTypes(map, target, function () { writeMapFile(map, target); });
         if (!map.fileName) {
           // Replace the untitled document with the saved file.
+          var tilesets = finish({});
           tiled.close(map);
           var reopened = tiled.open(target);
-          return { success: true, fileName: reopened ? reopened.fileName : target, reopened: !!reopened };
+          return Object.assign(tilesets, { success: true, fileName: reopened ? reopened.fileName : target, reopened: !!reopened });
         }
-        return {
+        return finish({
           success: true,
           fileName: target,
           note: "Saved a copy. The open document still refers to " + map.fileName
-        };
+        });
       }
       if (!map.fileName) {
         throw new Error("This map has not been saved yet. Pass file_path (e.g. C:/maps/level1.tmx)");
       }
-      if (!map.save()) throw new Error("Saving " + map.fileName + " failed (see the Tiled console)");
-      return { success: true, fileName: map.fileName };
+      saveAsset(map, " (see the Tiled console)");
+      return finish({ success: true, fileName: map.fileName });
     },
 
     close_map: function(params) {
@@ -765,12 +1534,13 @@ function getMapCommands() {
       var fileName = asset.fileName;
       if (params.save) {
         if (!asset.fileName) throw new Error("Map has no file name; save it with save_map file_path first");
-        if (!asset.save()) throw new Error("Saving " + asset.fileName + " failed");
+        saveAsset(asset);
       }
 
-      var discarded = asset.modified && !params.save;
+      var result = { success: true, fileName: fileName || null, discardedChanges: isModified(asset) && !params.save };
+      if (params.save && asset.isTileMap) saveTilesets(asset, params.save_tilesets, result);
       tiled.close(asset);
-      return { success: true, fileName: fileName || null, discardedChanges: discarded };
+      return result;
     },
 
     resize_map: function(params) {
@@ -781,11 +1551,24 @@ function getMapCommands() {
 
       var ox = params.offset_x || 0;
       var oy = params.offset_y || 0;
+      var cuts = map.infinite || ox < 0 || oy < 0 || w < map.width + ox || h < map.height + oy;
+      var tiles = cuts ? countTiles(map) : 0;
+      var objects = countObjects(map);
       runMacro(map, "Resize map", function () {
         map.resize(Qt.size(w, h), Qt.point(ox, oy), !!params.remove_objects);
       });
 
-      return { success: true, width: map.width, height: map.height };
+      var result = { success: true, width: map.width, height: map.height };
+      if (cuts) {
+        result.tilesRemoved = tiles - countTiles(map);
+        result.objectsRemoved = objects - countObjects(map);
+        result.objectsOutside = countObjects(map, true);
+        if (result.tilesRemoved || result.objectsRemoved) {
+          warn("Outside the new size: " + result.tilesRemoved + " tiles and " + result.objectsRemoved +
+            " objects were removed. undo_map brings them back");
+        }
+      }
+      return result;
     },
 
     set_map_orientation: function(params) {
@@ -822,7 +1605,7 @@ function getMapCommands() {
             fileName: asset.fileName || null,
             width: asset.width,
             height: asset.height,
-            modified: asset.modified,
+            modified: isModified(asset),
             isActive: asset === tiled.activeAsset
           });
         }
@@ -861,29 +1644,35 @@ function getMapCommands() {
       var map = requireMap();
       var hasRegion = params.region_x !== undefined && params.region_y !== undefined &&
         params.region_width !== undefined && params.region_height !== undefined;
-      var rules = params.rules_file || undefined;
-      if (hasRegion) {
-        var rect = Qt.rect(params.region_x, params.region_y, params.region_width, params.region_height);
-        if (rules) map.autoMap(rect, rules); else map.autoMap(rect);
-      } else {
-        if (rules) map.autoMap(rules); else map.autoMap();
+      if (!hasRegion && (params.region_x !== undefined || params.region_y !== undefined ||
+          params.region_width !== undefined || params.region_height !== undefined)) {
+        throw new Error("A region needs all of region_x, region_y, region_width and region_height. Leave all out for the whole map");
       }
+      var rules = params.rules_file || undefined;
+      if (rules && !File.exists(rules)) throw new Error("Rules file not found: " + rules);
+      _lastTilesetEdit = null;
+      var changed = changesMap(map, function () {
+        if (hasRegion) {
+          var rect = Qt.rect(params.region_x, params.region_y, params.region_width, params.region_height);
+          if (rules) map.autoMap(rect, rules); else map.autoMap(rect);
+        } else {
+          if (rules) map.autoMap(rules); else map.autoMap();
+        }
+      });
+      if (changed === false) warn("Nothing changed: no rules were found, or none matched this map");
       return {
         success: true,
+        changed: changed,
         note: rules ? undefined : "Uses the rules configured for this map/project (Project > Project Properties > Automapping rules). Pass rules_file to choose a rules map."
       };
     },
 
     undo_map: function(_params) {
-      var map = requireMap();
-      map.undo();
-      return { success: true };
+      return undoOrRedo("undo");
     },
 
     redo_map: function(_params) {
-      var map = requireMap();
-      map.redo();
-      return { success: true };
+      return undoOrRedo("redo");
     }
   };
 }
@@ -897,6 +1686,7 @@ function getLayerCommands() {
     runMacro(map, label, function () {
       insertNewLayer(map, layer, params.parent, params.above);
     });
+    warnNameTaken(map, layer);
     return { success: true, name: layer.name, type: type, parent: params.parent || null };
   }
 
@@ -961,11 +1751,19 @@ function getLayerCommands() {
       var layer = requireLayer(map, params.name);
       var parent = findParentOf(map, layer) || map;
 
+      var removed = [layer.name];
+      if (layer.isGroupLayer) eachLayer(layer, function (l) { removed.push(l.name); });
+
       runMacro(map, "Remove layer", function () {
         parent.removeLayer(layer);
       });
 
-      return { success: true, name: params.name };
+      var result = { success: true, name: params.name };
+      if (removed.length > 1) {
+        result.removedLayers = removed;
+        warn("The group was removed with the " + (removed.length - 1) + " layers in it. undo_map brings them back");
+      }
+      return result;
     },
 
     set_layer_property: function(params) {
@@ -983,17 +1781,35 @@ function getLayerCommands() {
         return n;
       }
       function asBool(v) {
-        if (typeof v === "string") return v.toLowerCase() === "true" || v === "1";
-        return !!v;
+        var b = toBool(v);
+        if (b === null) throw new Error("Expected true or false for " + prop + ", got " + JSON.stringify(v));
+        return b;
       }
       function asPoint(v, defX, defY) {
         if (typeof v === "string") {
           try { v = JSON.parse(v); } catch (e) { /* keep */ }
         }
         if (!v || typeof v !== "object") throw new Error(prop + " expects {x, y}");
-        return Qt.point(v.x !== undefined ? Number(v.x) : defX, v.y !== undefined ? Number(v.y) : defY);
+        return Qt.point(v.x !== undefined ? asNumber(v.x) : defX, v.y !== undefined ? asNumber(v.y) : defY);
+      }
+      function stored() {
+        switch (prop) {
+          case "visible": return layer.visible;
+          case "locked": return layer.locked;
+          case "opacity": return layer.opacity;
+          case "offset": return { x: layer.offset.x, y: layer.offset.y };
+          case "offset_x": return layer.offset.x;
+          case "offset_y": return layer.offset.y;
+          case "parallaxFactor":
+          case "parallax_factor": return { x: layer.parallaxFactor.x, y: layer.parallaxFactor.y };
+          case "tintColor":
+          case "tint_color": return layer.tintColor ? layer.tintColor.toString() : null;
+          case "name": return layer.name;
+          default: return layer.className;
+        }
       }
 
+      var oldName = layer.name;
       runMacro(map, "Set layer property", function () {
         switch (prop) {
           case "visible":
@@ -1004,6 +1820,9 @@ function getLayerCommands() {
             break;
           case "opacity":
             layer.opacity = Math.max(0, Math.min(1, asNumber(val)));
+            if (asNumber(val) !== Math.max(0, Math.min(1, asNumber(val)))) {
+              warn("Opacity goes from 0 to 1; " + val + " was changed to " + layer.opacity);
+            }
             break;
           case "offset":
             layer.offset = asPoint(val, layer.offset.x, layer.offset.y);
@@ -1036,7 +1855,8 @@ function getLayerCommands() {
         }
       });
 
-      return { success: true, layer: layer.name, property: prop };
+      if (prop === "name" && layer.name !== oldName) warnNameTaken(map, layer);
+      return { success: true, layer: layer.name, property: prop, value: stored() };
     },
 
     rename_layer: function(params) {
@@ -1045,10 +1865,10 @@ function getLayerCommands() {
       if (!params.new_name) throw new Error("new_name is required");
 
       var layer = requireLayer(map, params.old_name);
-
       runMacro(map, "Rename layer", function () {
         layer.name = params.new_name;
       });
+      warnNameTaken(map, layer);
 
       return { success: true, old_name: params.old_name, new_name: params.new_name };
     },
@@ -1105,7 +1925,8 @@ function getTileCommands() {
           x: params.x,
           y: params.y,
           empty: true,
-          tileId: -1
+          tileId: -1,
+          outOfBounds: inMap(map, params.x, params.y) ? undefined : true
         };
       }
 
@@ -1174,13 +1995,14 @@ function getTileCommands() {
       var tileset = requireTileset(map, params.tileset);
       var tile = getTileFromTileset(tileset, params.tile_id);
 
-      var count = params.width * params.height;
+      var r = clipToMap(map, params.x, params.y, params.width, params.height);
+      var count = r.width * r.height;
 
       runMacro(map, "Fill rectangle", function () {
         var edit = layer.edit();
-        for (var dy = 0; dy < params.height; dy++) {
-          for (var dx = 0; dx < params.width; dx++) {
-            edit.setTile(params.x + dx, params.y + dy, tile);
+        for (var dy = 0; dy < r.height; dy++) {
+          for (var dx = 0; dx < r.width; dx++) {
+            edit.setTile(r.x + dx, r.y + dy, tile);
           }
         }
         edit.apply();
@@ -1208,11 +2030,16 @@ function getTileCommands() {
 
       var layer = requireTileLayer(map, params.layer);
 
+      var r = clipToMap(map, params.x, params.y, params.width, params.height);
+      var removed = 0;
+
       runMacro(map, "Clear rectangle", function () {
         var edit = layer.edit();
-        for (var dy = 0; dy < params.height; dy++) {
-          for (var dx = 0; dx < params.width; dx++) {
-            edit.setTile(params.x + dx, params.y + dy, null);
+        for (var dy = 0; dy < r.height; dy++) {
+          for (var dx = 0; dx < r.width; dx++) {
+            var cell = layer.cellAt(r.x + dx, r.y + dy);
+            if (cell && cell.tileId !== -1) removed++;
+            edit.setTile(r.x + dx, r.y + dy, null);
           }
         }
         edit.apply();
@@ -1220,7 +2047,8 @@ function getTileCommands() {
 
       return {
         success: true,
-        tilesCleared: params.width * params.height
+        tilesCleared: r.width * r.height,
+        tilesRemoved: removed
       };
     },
 
@@ -1232,11 +2060,7 @@ function getTileCommands() {
 
       runMacro(map, "Clear layer", function () {
         var edit = layer.edit();
-        for (var y = 0; y < map.height; y++) {
-          for (var x = 0; x < map.width; x++) {
-            edit.setTile(x, y, null);
-          }
-        }
+        eachTile(map, layer, function (x, y) { edit.setTile(x, y, null); });
         edit.apply();
       });
 
@@ -1250,27 +2074,26 @@ function getTileCommands() {
       var layer = requireTileLayer(map, params.layer);
       var tiles = [];
 
-      for (var y = 0; y < map.height; y++) {
-        for (var x = 0; x < map.width; x++) {
-          var cell = layer.cellAt(x, y);
-          if (!cell || cell.tileId === -1) continue;
+      eachTile(map, layer, function (x, y, cell) {
+        var tile = layer.tileAt(x, y);
+        var tilesetName = tile && tile.tileset ? tile.tileset.name : null;
+        var localId = tile ? tile.id : cell.tileId;
 
-          var tile = layer.tileAt(x, y);
-          var tilesetName = tile && tile.tileset ? tile.tileset.name : null;
-          var localId = tile ? tile.id : cell.tileId;
+        if (params.tileset && tilesetName !== params.tileset) return;
+        if (params.tile_id !== undefined && localId !== params.tile_id) return;
 
-          if (params.tileset && tilesetName !== params.tileset) continue;
-          if (params.tile_id !== undefined && localId !== params.tile_id) continue;
-
-          tiles.push({
-            x: x,
-            y: y,
-            tileId: cell.tileId,
-            localTileId: localId,
-            tileset: tilesetName
-          });
-        }
-      }
+        var used = {
+          x: x,
+          y: y,
+          tileId: cell.tileId,
+          localTileId: localId,
+          tileset: tilesetName
+        };
+        if (cell.flippedHorizontally) used.flippedHorizontally = true;
+        if (cell.flippedVertically) used.flippedVertically = true;
+        if (cell.flippedAntiDiagonally) used.flippedAntiDiagonally = true;
+        tiles.push(used);
+      });
 
       return { layer: params.layer, tiles: tiles, count: tiles.length };
     },
@@ -1331,51 +2154,68 @@ function getTileCommands() {
         return { success: true, tilesFilled: 0, note: "Start position already has the target tile" };
       }
 
-      var visited = {};
-      var queue = [{ x: params.x, y: params.y }];
-      var toFill = [];
-      var key = function (x, y) { return x + "," + y; };
+      var area = { x: 0, y: 0, width: layer.width, height: layer.height };
+      if (map.infinite) {
+        area = unionBounds(unionBounds(layerBounds(map, layer), { x: 0, y: 0, width: map.width, height: map.height }),
+          { x: params.x, y: params.y, width: 1, height: 1 });
+      }
+      // Empty cells between tiles that lie far apart can be too many to go through.
+      var most = map.infinite && !startTile ? 4000000 : Infinity;
+      var reachedEdge = false;
+      function inArea(x, y) {
+        return x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height;
+      }
 
-      visited[key(params.x, params.y)] = true;
-
-      var qHead = 0;
-      while (qHead < queue.length) {
-        var pos = queue[qHead++];
-        var px = pos.x;
-        var py = pos.y;
-
-        if (px < 0 || px >= layer.width || py < 0 || py >= layer.height) continue;
-
-        if (tileKey(layer.tileAt(px, py)) !== targetKey) continue;
-
-        toFill.push({ x: px, y: py });
-
-        var neighbors = [
-          { x: px - 1, y: py },
-          { x: px + 1, y: py },
-          { x: px, y: py - 1 },
-          { x: px, y: py + 1 }
-        ];
-
-        for (var ni = 0; ni < neighbors.length; ni++) {
-          var n = neighbors[ni];
-          var k = key(n.x, n.y);
-          if (!visited[k] && n.x >= 0 && n.x < layer.width && n.y >= 0 && n.y < layer.height) {
-            visited[k] = true;
-            queue.push(n);
-          }
+      // Visited cells in blocks of 64x64, since the area can be large and mostly unused.
+      var blocks = {}, block = null, blockKey = -1;
+      var acrossBlocks = Math.floor(area.width / 64) + 1;
+      function visit(x, y) {
+        if (!inArea(x, y)) {
+          reachedEdge = true;
+          return;
         }
+        var dx = x - area.x, dy = y - area.y;
+        var k = Math.floor(dy / 64) * acrossBlocks + Math.floor(dx / 64);
+        if (k !== blockKey) {
+          blockKey = k;
+          block = blocks[k] || (blocks[k] = new Uint8Array(4096));
+        }
+        var at = (dy % 64) * 64 + dx % 64;
+        if (block[at]) return;
+        block[at] = 1;
+        if (tileKey(layer.tileAt(x, y)) !== targetKey) return;
+        fillX.push(x);
+        fillY.push(y);
+      }
+
+      var fillX = [], fillY = [];
+      visit(params.x, params.y);
+      for (var next = 0; next < fillX.length; next++) {
+        if (fillX.length > most) {
+          throw new Error("The empty area around (" + params.x + ", " + params.y + ") has more than " + most +
+            " cells; nothing was changed. Use fill_rect for a part of it");
+        }
+        var px = fillX[next], py = fillY[next];
+        visit(px - 1, py);
+        visit(px + 1, py);
+        visit(px, py - 1);
+        visit(px, py + 1);
+      }
+
+      if (map.infinite && !startTile && reachedEdge) {
+        warn("An infinite map has no edge: only empty cells from (" + area.x + ", " + area.y + ") to (" +
+          (area.x + area.width - 1) + ", " + (area.y + area.height - 1) + ") were filled");
       }
 
       runMacro(map, "Flood fill", function () {
         var edit = layer.edit();
-        for (var fi = 0; fi < toFill.length; fi++) {
-          edit.setTile(toFill[fi].x, toFill[fi].y, newTile);
+        for (var fi = 0; fi < fillX.length; fi++) {
+          edit.setTile(fillX[fi], fillY[fi], newTile);
         }
         edit.apply();
       });
 
-      return { success: true, tilesFilled: toFill.length };
+      return { success: true, tilesFilled: fillX.length };
     }
   };
 }
@@ -1451,7 +2291,11 @@ function getTilesetCommands() {
         if (findTileset(map, asset.name) === asset) {
           return { success: true, name: asset.name, alreadyInMap: true };
         }
+        if (findTileset(map, asset.name)) {
+          warn("A tileset named '" + asset.name + "' already exists in this map. Tools that take a tileset name use the first one");
+        }
         if (!map.addTileset(asset)) throw new Error("Could not add tileset " + asset.name + " to the map");
+        _lastTilesetEdit = null;
         return {
           success: true,
           name: asset.name,
@@ -1477,6 +2321,11 @@ function getTilesetCommands() {
       }
 
       map.addTileset(ts);
+      _lastTilesetEdit = null;
+      if (params.image && ts.tileCount === 0) {
+        warn("The tileset has no tiles: the image (" + ts.imageWidth + "x" + ts.imageHeight +
+          ") is smaller than one tile, or could not be read");
+      }
 
       return {
         success: true,
@@ -1501,6 +2350,7 @@ function getTilesetCommands() {
           "Clear those tiles (and tile objects) first");
       }
       if (!map.removeTileset(ts)) throw new Error("Tiled refused to remove tileset " + params.name);
+      _lastTilesetEdit = null;
       return { success: true, name: params.name };
     },
 
@@ -1515,6 +2365,8 @@ function getTilesetCommands() {
         throw new Error("Tileset '" + ts.name + "' is an image collection; use add_tile_to_collection instead");
       }
 
+      var oldColumns = ts.columnCount;
+      var inUse = map.usedTilesets().indexOf(ts) >= 0;
       if (params.tile_width || params.tile_height) {
         if (params.tile_width) ts.tileWidth = params.tile_width;
         if (params.tile_height) ts.tileHeight = params.tile_height;
@@ -1522,6 +2374,17 @@ function getTilesetCommands() {
       if (params.tile_spacing !== undefined) ts.tileSpacing = params.tile_spacing;
       if (params.margin !== undefined) ts.margin = params.margin;
       ts.imageFileName = params.image;
+      tilesetEdited(ts);
+
+      if (inUse && ts.columnCount !== oldColumns) {
+        warn("The image has " + ts.columnCount + " columns instead of " + oldColumns +
+          ". Tiles already placed keep their IDs and now show another part of the image");
+      }
+      var perColumn = Math.floor((ts.imageHeight - ts.margin + ts.tileSpacing) / (ts.tileHeight + ts.tileSpacing));
+      if (ts.columnCount * perColumn < ts.tileCount) {
+        warn("The image holds " + (ts.columnCount * perColumn) + " tiles, but the tileset still lists " +
+          ts.tileCount + ". Tiles with higher IDs are blank");
+      }
 
       return {
         success: true,
@@ -1543,6 +2406,7 @@ function getTilesetCommands() {
       var tile = ts.addTile();
       if (params.image) tile.imageFileName = params.image;
       if (params.class_name) tile.className = params.class_name;
+      tilesetEdited(ts);
 
       return {
         success: true,
@@ -1561,6 +2425,7 @@ function getTilesetCommands() {
       if (!ts.isCollection) throw new Error("Tiles can only be removed from image collection tilesets");
 
       ts.removeTiles([tile]);
+      tilesetEdited(ts);
 
       return {
         success: true,
@@ -1576,6 +2441,7 @@ function getTilesetCommands() {
       var tile = requireTile(ts, params.tile_id);
 
       tile.className = params.class_name || "";
+      tilesetEdited(ts);
 
       return {
         success: true,
@@ -1592,6 +2458,7 @@ function getTilesetCommands() {
       var tile = requireTile(ts, params.tile_id);
 
       tile.probability = params.probability;
+      tilesetEdited(ts);
 
       return {
         success: true,
@@ -1668,7 +2535,16 @@ function getObjectCommands() {
 
   /** Create a MapObject from a spec (shared by add_object and add_objects_batch). */
   function buildObject(map, spec) {
-    var shapeName = String(spec.shape || (spec.tile_id !== undefined && spec.tileset ? "rectangle" : "rectangle")).toLowerCase();
+    // Without a shape, a point list or text says what is meant.
+    var hasTile = spec.tile_id !== undefined || spec.tileset !== undefined;
+    var shapeName = String(spec.shape ||
+      (hasTile ? "rectangle" : spec.polygon ? "polygon" : spec.text !== undefined ? "text" : "rectangle")).toLowerCase();
+    if (spec.polygon && shapeName !== "polygon" && shapeName !== "polyline") {
+      warn("polygon was ignored: a " + shapeName + " object has no point list. Use shape: \"polygon\" or \"polyline\"");
+    }
+    if (spec.text !== undefined && shapeName !== "text") {
+      warn("text was ignored: a " + shapeName + " object holds no text. Use shape: \"text\"");
+    }
     var obj = new MapObject(shapeValue(shapeName), spec.name || "");
 
     obj.x = spec.x || 0;
@@ -1705,7 +2581,9 @@ function getObjectCommands() {
 
     if (spec.properties && typeof spec.properties === "object") {
       for (var key in spec.properties) {
-        if (Object.prototype.hasOwnProperty.call(spec.properties, key)) obj.setProperty(key, spec.properties[key]);
+        if (Object.prototype.hasOwnProperty.call(spec.properties, key)) {
+          propertySetter(map, obj, key, spec.properties[key])();
+        }
       }
     }
 
@@ -1742,6 +2620,11 @@ function getObjectCommands() {
       } else {
         obj = findObjectByName(layer, params.name);
         if (!obj) throw new Error("Object not found with name: " + params.name + " in layer " + layer.name);
+        var ids = layer.objects.filter(function (o) { return o.name === params.name; }).map(function (o) { return o.id; });
+        if (ids.length > 1) {
+          warn("There are " + ids.length + " objects named '" + params.name + "' (ids " + ids.join(", ") +
+            "); this is the first. Use id to choose");
+        }
       }
 
       var info = describeObject(obj);
@@ -1778,6 +2661,14 @@ function getObjectCommands() {
       var layer = requireObjectLayer(map, params.layer);
       var obj = findObjectById(layer, params.id);
       if (!obj) throw new Error("Object not found with id: " + params.id + " in layer " + layer.name);
+
+      var shape = SHAPE_NAMES[obj.shape] || String(obj.shape);
+      if (params.polygon && shape !== "polygon" && shape !== "polyline") {
+        throw new Error("Object " + params.id + " is a " + shape + " and has no polygon. Nothing was changed");
+      }
+      if (params.text !== undefined && shape !== "text") {
+        throw new Error("Object " + params.id + " is a " + shape + " and holds no text. Nothing was changed");
+      }
 
       runMacro(map, "Update object", function () {
         if (params.name !== undefined) obj.name = params.name;
@@ -1844,40 +2735,10 @@ function getObjectCommands() {
 // ══════════════════════════════════════════════════════════════════════════
 
 function getPropertyCommands() {
-  /**
-   * Set a custom property honoring an optional explicit type:
-   * string, int, float, bool, color, file, object.
-   */
-  function setTypedProperty(element, name, value, type) {
-    if (!type) {
-      element.setProperty(name, value);
-      return;
-    }
-    switch (String(type).toLowerCase()) {
-      case "string":
-        element.setProperty(name, String(value));
-        break;
-      case "int":
-        element.setProperty(name, Math.round(Number(value)));
-        break;
-      case "float":
-        element.setFloatProperty(name, Number(value));
-        break;
-      case "bool":
-        element.setProperty(name, typeof value === "string" ? value.toLowerCase() === "true" : !!value);
-        break;
-      case "color":
-        element.setColorProperty(name, tiled.color(String(value)));
-        break;
-      case "file":
-        element.setProperty(name, tiled.filePath(String(value)));
-        break;
-      case "object":
-        element.setProperty(name, tiled.objectRef(Math.round(Number(value))));
-        break;
-      default:
-        throw new Error("Unknown property type: " + type + ". Use string, int, float, bool, color, file or object");
-    }
+  /** Asset whose undo history covers the element. */
+  function assetOf(map, element) {
+    if (element.isTileset) return element;
+    return element.tileset && element.tileset.isTileset ? element.tileset : map;
   }
 
   return {
@@ -1905,9 +2766,7 @@ function getPropertyCommands() {
 
       var element = resolveTarget(map, params);
 
-      runMacro(map, "Set property", function () {
-        setTypedProperty(element, params.name, params.value, params.type);
-      });
+      runMacro(assetOf(map, element), "Set property", propertySetter(map, element, params.name, params.value, params.type));
 
       return {
         success: true,
@@ -1924,7 +2783,7 @@ function getPropertyCommands() {
       var element = resolveTarget(map, params);
       var existed = element.property(params.name) !== undefined;
 
-      runMacro(map, "Remove property", function () {
+      runMacro(assetOf(map, element), "Remove property", function () {
         element.removeProperty(params.name);
       });
 
@@ -1964,12 +2823,16 @@ function getPropertyCommands() {
       var element = resolveTarget(map, params);
       var types = params.types || {};
 
-      runMacro(map, "Set properties", function () {
-        for (var key in params.properties) {
-          if (Object.prototype.hasOwnProperty.call(params.properties, key)) {
-            setTypedProperty(element, key, params.properties[key], types[key]);
-          }
-        }
+      // Check everything first so a bad value sets nothing.
+      var setters = Object.keys(params.properties).map(function (key) {
+        return propertySetter(map, element, key, params.properties[key], types[key]);
+      });
+      for (var t in types) {
+        if (params.properties[t] === undefined) warn("types names '" + t + "', which is not in properties");
+      }
+
+      runMacro(assetOf(map, element), "Set properties", function () {
+        setters.forEach(function (set) { set(); });
       });
 
       return {
@@ -1989,9 +2852,7 @@ function getPropertyCommands() {
       if (!params.name) throw new Error("property name is required");
       if (params.value === undefined) throw new Error("property value is required");
 
-      runMacro(map, "Set map property", function () {
-        setTypedProperty(map, params.name, params.value, params.type);
-      });
+      runMacro(map, "Set map property", propertySetter(map, map, params.name, params.value, params.type));
 
       return {
         success: true,
@@ -2078,6 +2939,7 @@ function getTerrainCommands() {
       }
 
       var ws = ts.addWangSet(params.name, type);
+      tilesetEdited(ts);
 
       return {
         success: true,
@@ -2094,6 +2956,7 @@ function getTerrainCommands() {
       var ws = requireWangSet(ts, params.name);
 
       ts.removeWangSet(ws);
+      tilesetEdited(ts);
 
       return { success: true, tileset: ts.name, name: params.name };
     },
@@ -2105,10 +2968,18 @@ function getTerrainCommands() {
       var ts = requireTileset(map, params.tileset);
       var ws = requireWangSet(ts, params.terrain_set);
 
+      for (var i = 1; i <= ws.colorCount; i++) {
+        if (wangColorName(ws, i).toLowerCase() === String(params.name).toLowerCase()) {
+          warn("A terrain named '" + params.name + "' already exists (index " + i + "). Use the index to choose one");
+          break;
+        }
+      }
+
       // The scripting API exposes Wang colors only by count and name.
       ws.colorCount = ws.colorCount + 1;
       var index = ws.colorCount;
       ws.setColorName(index, params.name);
+      tilesetEdited(ts);
 
       var result = {
         success: true,
@@ -2157,6 +3028,7 @@ function getTerrainCommands() {
       }
       for (var c = index; c < count; c++) ws.setColorName(c, wangColorName(ws, c + 1));
       ws.colorCount = count - 1;
+      tilesetEdited(ts);
 
       return {
         success: true,
@@ -2180,6 +3052,15 @@ function getTerrainCommands() {
 
       var wangId = wangIdFromParam(ws, params.wang_id);
       ws.setWangId(tile, wangId);
+      tilesetEdited(ts);
+
+      // Positions the set type does not use make the tile match nothing.
+      var unused = ws.type === WangSet.Corner ? 0 : ws.type === WangSet.Edge ? 1 : -1;
+      if (unused >= 0 && wangId.some(function (v, i) { return v > 0 && i % 2 === unused; })) {
+        warn("This is " + (unused ? "an edge" : "a corner") + " set: only the positions " +
+          (unused ? "top, right, bottom and left" : "topRight, bottomRight, bottomLeft and topLeft") +
+          " may have a color. Set the others to 0, or the tile will not be used");
+      }
 
       return {
         success: true,
@@ -2197,6 +3078,9 @@ function getTerrainCommands() {
 // ══════════════════════════════════════════════════════════════════════════
 
 function getEditorCommands() {
+  // Actions that are meant to change the map; the answer says whether they did.
+  var EDIT_ACTIONS = { Undo: 1, Redo: 1, Cut: 1, Paste: 1, PasteInPlace: 1, Delete: 1, AutoMap: 1 };
+
   // Actions that open a modal dialog; triggering them would block Tiled (and
   // this extension) until a human closes the dialog.
   var DIALOG_ACTIONS = {
@@ -2230,7 +3114,7 @@ function getEditorCommands() {
           fileName: tiled.activeAsset.fileName || null,
           isTileMap: tiled.activeAsset.isTileMap,
           isTileset: tiled.activeAsset.isTileset,
-          modified: tiled.activeAsset.modified
+          modified: isModified(tiled.activeAsset)
         };
       }
 
@@ -2250,7 +3134,7 @@ function getEditorCommands() {
           type: asset.isTileMap ? "map" : asset.isTileset ? "tileset" : "other",
           isTileMap: asset.isTileMap,
           isActive: asset === tiled.activeAsset,
-          modified: asset.modified || false
+          modified: isModified(asset)
         });
       }
       return { assets: assets };
@@ -2271,8 +3155,19 @@ function getEditorCommands() {
           "Use the dedicated tool instead (e.g. save_map with file_path, export_map, render_map_to_image), " +
           "or pass allow_dialog: true if someone is at the editor");
       }
-      tiled.trigger(params.action);
-      return { success: true, action: params.action };
+      var result = { success: true, action: params.action };
+      var map = tiled.activeAsset;
+      if (!EDIT_ACTIONS[params.action] || !map || !map.isTileMap) {
+        tiled.trigger(params.action);
+        return result;
+      }
+      _lastTilesetEdit = null;
+      result.changed = changesMap(map, function () { tiled.trigger(params.action); });
+      if (result.changed === false) {
+        warn("The map did not change. Nothing was selected, on the clipboard or left to undo" +
+          (params.action === "Paste" ? "; pasting tiles only picks them up as a stamp for the mouse" : ""));
+      }
+      return result;
     },
 
     log_message: function(params) {
@@ -2443,6 +3338,10 @@ function getProjectCommands() {
       if (!params.file_path) throw new Error("file_path is required");
       if (params.content === undefined) throw new Error("content is required");
 
+      var open = findOpenAsset(params.file_path);
+      if (open && isModified(open)) {
+        warn("This file is open in Tiled with unsaved changes. Saving it there will overwrite what was written now");
+      }
       ensureParentDir(params.file_path);
       var file = new TextFile(params.file_path, TextFile.WriteOnly);
       file.write(String(params.content));
@@ -2492,6 +3391,8 @@ function getProjectCommands() {
       if (!File.exists(params.file_path)) throw new Error("File not found: " + params.file_path);
       var asset = tiled.open(params.file_path);
       if (!asset) throw new Error("Failed to open: " + params.file_path);
+      warnMissingFiles(asset);
+      warnUnknownTypes(asset);
       return {
         success: true,
         fileName: asset.fileName,
@@ -2504,7 +3405,7 @@ function getProjectCommands() {
       if (!params.file_path) throw new Error("file_path is required");
       var asset = findOpenAsset(params.file_path);
       if (!asset) throw new Error("Asset not open: " + params.file_path);
-      var discarded = asset.modified;
+      var discarded = isModified(asset);
       tiled.close(asset);
       return { success: true, fileName: params.file_path, discardedChanges: discarded };
     }
@@ -2526,6 +3427,13 @@ function getImageCommands() {
     return out;
   }
 
+  /** 8-digit colors are #AARRGGBB in Tiled; the CSS order gives opaque yellow. */
+  function warnCssAlpha(color) {
+    if (/^#ffffff00$/i.test(String(color))) {
+      warn("'" + color + "' is read as #AARRGGBB: opaque yellow. For a transparent background use '#00ffffff'");
+    }
+  }
+
   function checkRect(img, x, y, w, h) {
     if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > img.width || y + h > img.height) {
       throw new Error("Region " + x + "," + y + " " + w + "x" + h + " is outside the image (" + img.width + "x" + img.height + ")");
@@ -2541,6 +3449,7 @@ function getImageCommands() {
 
       var img = new Image(params.width, params.height, Image.Format_ARGB32);
       img.fill(params.fill_color || "#00000000");
+      warnCssAlpha(params.fill_color);
       saveImage(img, params.output_path);
 
       return {
@@ -2630,6 +3539,9 @@ function getImageCommands() {
       img = toArgbImage(img);
       var x0 = Math.max(0, params.x), y0 = Math.max(0, params.y);
       var x1 = Math.min(img.width, params.x + params.width), y1 = Math.min(img.height, params.y + params.height);
+      if (x1 <= x0 || y1 <= y0) {
+        throw new Error("The region is outside the image (" + img.width + "x" + img.height + "); nothing was changed");
+      }
       for (var py = y0; py < y1; py++) {
         for (var px = x0; px < x1; px++) {
           setImagePixel(img, px, py, params.color);
@@ -2690,6 +3602,7 @@ function getImageCommands() {
 
       var img = new Image(totalW, totalH, Image.Format_ARGB32);
       img.fill(params.background_color || "#00000000");
+      warnCssAlpha(params.background_color);
 
       if (params.draw_grid) {
         // Outline every tile cell (1 px border inside the cell).
@@ -2729,18 +3642,45 @@ function getImageCommands() {
 
 function getExportCommands() {
   function exportWith(map, outputPath, formatName) {
+    if (map.fileName && sameFile(map.fileName, outputPath)) {
+      var ownExtensions = { tmx: ["tmx", "xml"], json: ["json", "tmj"], js: ["js"] }[formatName] || [];
+      if (formatName && ownExtensions.indexOf(map.fileName.split(".").pop().toLowerCase()) < 0) {
+        throw new Error("That is the open map's own file. Exporting " + formatName + " there would replace the map; use another path");
+      }
+    }
+    checkNotOpenModified(outputPath, map);
     writeMapFile(map, outputPath, formatName);
-    return { success: true, output_path: outputPath, format: formatName || "(from file extension)" };
+    var result = { success: true, output_path: outputPath, format: formatName || "(from file extension)" };
+    if (formatName === "csv") describeCsv(map, outputPath, result);
+    return result;
+  }
+
+  /** Tiled writes one CSV file per tile layer when there are several. */
+  function describeCsv(map, outputPath, result) {
+    var names = [], others = 0;
+    eachLayer(map, function (layer) {
+      if (layer.isTileLayer) names.push(layer.name);
+      else if (!layer.isGroupLayer) others++;
+    });
+    var path = String(outputPath).replace(/\\/g, "/");
+    var dot = path.lastIndexOf(".");
+    if (dot <= path.lastIndexOf("/")) dot = path.length;
+    result.files = (names.length === 1 ? [path] : names.map(function (n) {
+      return path.substring(0, dot) + "_" + n + path.substring(dot);
+    })).filter(function (f) { return File.exists(f); });
+    if (names.length > 1) warn("One file per tile layer was written (see files), not " + outputPath);
+    if (others) warn("CSV holds tile layers only; " + others + " other layers were not exported");
   }
 
   return {
     get_export_formats: function(_params) {
       var mapFormats = tiled.mapFormats.map(function (name) {
         var fmt = tiled.mapFormat(name);
+        var filter = (fmt && fmt.nameFilter) || ""; // since Tiled 1.11.1
         return {
           name: name,
-          description: fmt ? fmt.name : null,
-          extension: fmt ? fmt.extension : null,
+          description: filter.replace(/\s*\([^()]*\)\s*$/, "") || null,
+          extension: (/\*\.(\w+)/.exec(filter) || [])[1] || null,
           canRead: fmt ? fmt.canRead : false,
           canWrite: fmt ? fmt.canWrite : false
         };
@@ -2748,10 +3688,11 @@ function getExportCommands() {
 
       var tilesetFormats = tiled.tilesetFormats.map(function (name) {
         var fmt = tiled.tilesetFormat(name);
+        var filter = (fmt && fmt.nameFilter) || "";
         return {
           name: name,
-          description: fmt ? fmt.name : null,
-          extension: fmt ? fmt.extension : null,
+          description: filter.replace(/\s*\([^()]*\)\s*$/, "") || null,
+          extension: (/\*\.(\w+)/.exec(filter) || [])[1] || null,
           canRead: fmt ? fmt.canRead : false,
           canWrite: fmt ? fmt.canWrite : false
         };
@@ -2850,20 +3791,24 @@ function getAnalysisCommands() {
       var totalObjects = 0;
       var totalTilesPlaced = 0;
       var emptyTiles = 0;
+      var totalCells = 0;
+      var tilesetUsage = {};
 
       function analyzeLayer(layer) {
         if (layer.isTileLayer) {
           tileLayerCount++;
-          for (var y = 0; y < map.height; y++) {
-            for (var x = 0; x < map.width; x++) {
-              var cell = layer.cellAt(x, y);
-              if (cell && cell.tileId !== -1) {
-                totalTilesPlaced++;
-              } else {
-                emptyTiles++;
-              }
+          var bounds = layerBounds(map, layer);
+          var placed = 0;
+          eachTile(map, layer, function (x, y) {
+            placed++;
+            var tile = layer.tileAt(x, y);
+            if (tile && tile.tileset) {
+              tilesetUsage[tile.tileset.name] = (tilesetUsage[tile.tileset.name] || 0) + 1;
             }
-          }
+          });
+          totalTilesPlaced += placed;
+          totalCells += bounds.width * bounds.height;
+          emptyTiles += bounds.width * bounds.height - placed;
         } else if (layer.isObjectLayer) {
           objectLayerCount++;
           totalObjects += layer.objectCount;
@@ -2881,32 +3826,9 @@ function getAnalysisCommands() {
         analyzeLayer(map.layerAt(i));
       }
 
-      var totalCells = map.width * map.height * tileLayerCount;
       var fillPercentage = totalCells > 0
         ? Math.round((totalTilesPlaced / totalCells) * 10000) / 100
         : 0;
-
-      var tilesetUsage = {};
-      function countTilesetUsage(layer) {
-        if (layer.isTileLayer) {
-          for (var y = 0; y < map.height; y++) {
-            for (var x = 0; x < map.width; x++) {
-              var tile = layer.tileAt(x, y);
-              if (tile && tile.tileset) {
-                var name = tile.tileset.name;
-                tilesetUsage[name] = (tilesetUsage[name] || 0) + 1;
-              }
-            }
-          }
-        } else if (layer.isGroupLayer) {
-          for (var i = 0; i < layer.layerCount; i++) {
-            countTilesetUsage(layer.layerAt(i));
-          }
-        }
-      }
-      for (var j = 0; j < map.layerCount; j++) {
-        countTilesetUsage(map.layerAt(j));
-      }
 
       return {
         mapSize: { width: map.width, height: map.height },
@@ -2916,7 +3838,7 @@ function getAnalysisCommands() {
           height: map.height * map.tileHeight
         },
         layers: {
-          total: map.layerCount,
+          total: tileLayerCount + objectLayerCount + groupLayerCount + imageLayerCount,
           tileLayers: tileLayerCount,
           objectLayers: objectLayerCount,
           groupLayers: groupLayerCount,
@@ -2942,8 +3864,7 @@ function getAnalysisCommands() {
       var map = requireMap();
       if (!params.layer) throw new Error("layer is required");
 
-      var layer = findLayer(map, params.layer);
-      if (!layer) throw new Error("Layer not found: " + params.layer);
+      var layer = requireLayer(map, params.layer);
 
       var result = {
         name: layer.name,
@@ -2955,33 +3876,29 @@ function getAnalysisCommands() {
       if (layer.isTileLayer) {
         result.type = "tilelayer";
         var placed = 0;
-        var empty = 0;
         var tileIds = {};
+        var bounds = layerBounds(map, layer);
+        var cells = bounds.width * bounds.height;
 
-        for (var y = 0; y < map.height; y++) {
-          for (var x = 0; x < map.width; x++) {
-            var cell = layer.cellAt(x, y);
-            if (cell && cell.tileId !== -1) {
-              placed++;
-              tileIds[cell.tileId] = (tileIds[cell.tileId] || 0) + 1;
-            } else {
-              empty++;
-            }
-          }
-        }
+        // The same local ID in two tilesets is two different tiles.
+        eachTile(map, layer, function (x, y, cell) {
+          placed++;
+          var tile = layer.tileAt(x, y);
+          var tilesetName = tile && tile.tileset ? tile.tileset.name : null;
+          var key = tilesetName + "#" + cell.tileId;
+          if (!tileIds[key]) tileIds[key] = { tileId: cell.tileId, tileset: tilesetName, count: 0 };
+          tileIds[key].count++;
+        });
 
         result.tilesPlaced = placed;
-        result.tilesEmpty = empty;
+        result.tilesEmpty = cells - placed;
         result.uniqueTileIds = Object.keys(tileIds).length;
         result.fillPercentage =
-          Math.round((placed / (map.width * map.height)) * 10000) / 100;
+          cells > 0 ? Math.round((placed / cells) * 10000) / 100 : 0;
 
-        var sorted = Object.entries(tileIds)
-          .sort(function (a, b) { return b[1] - a[1]; })
+        result.mostUsedTiles = Object.values(tileIds)
+          .sort(function (a, b) { return b.count - a.count; })
           .slice(0, 10);
-        result.mostUsedTiles = sorted.map(function (entry) {
-          return { tileId: parseInt(entry[0]), count: entry[1] };
-        });
       } else if (layer.isObjectLayer) {
         result.type = "objectgroup";
         result.objectCount = layer.objectCount;
@@ -3012,15 +3929,7 @@ function getAnalysisCommands() {
           var layer = parent.layerAt(i);
 
           if (layer.isTileLayer) {
-            var hasContent = false;
-            for (var y = 0; y < map.height && !hasContent; y++) {
-              for (var x = 0; x < map.width && !hasContent; x++) {
-                var cell = layer.cellAt(x, y);
-                if (cell && cell.tileId !== -1) {
-                  hasContent = true;
-                }
-              }
-            }
+            var hasContent = layer.region().boundingRect.width > 0;
             if (!hasContent) {
               issues.push({
                 type: "warning",
@@ -3057,14 +3966,10 @@ function getAnalysisCommands() {
         for (var i = 0; i < parent.layerCount; i++) {
           var layer = parent.layerAt(i);
           if (layer.isTileLayer) {
-            for (var y = 0; y < map.height; y++) {
-              for (var x = 0; x < map.width; x++) {
-                var tile = layer.tileAt(x, y);
-                if (tile && tile.tileset) {
-                  usedTilesets[tile.tileset.name] = true;
-                }
-              }
-            }
+            eachTile(map, layer, function (x, y) {
+              var tile = layer.tileAt(x, y);
+              if (tile && tile.tileset) usedTilesets[tile.tileset.name] = true;
+            });
           }
           if (layer.isGroupLayer) collectUsedTilesets(layer);
         }
@@ -3083,16 +3988,20 @@ function getAnalysisCommands() {
       }
 
       for (var mi = 0; mi < tilesets.length; mi++) {
-        if (!tilesets[mi].isCollection && tilesets[mi].imageFileName && tilesets[mi].imageWidth === 0) {
+        if (!tilesets[mi].isCollection && tilesets[mi].imageFileName && tilesets[mi].imageWidth === 0 &&
+            File.exists(tilesets[mi].imageFileName)) {
           issues.push({
             type: "error",
             category: "missing_image",
-            message: "Tileset '" + tilesets[mi].name + "' has a missing or broken image"
+            message: "Tileset '" + tilesets[mi].name + "' has a broken image"
           });
         }
       }
+      missingFiles(map).forEach(function (m) {
+        issues.push({ type: "error", category: m.category, message: m.message });
+      });
 
-      if (map.modified) {
+      if (isModified(map)) {
         issues.push({
           type: "info",
           category: "unsaved",
@@ -3122,10 +4031,8 @@ function getAnalysisCommands() {
       if (!params.layer_a) throw new Error("layer_a is required");
       if (!params.layer_b) throw new Error("layer_b is required");
 
-      var a = findLayer(map, params.layer_a);
-      var b = findLayer(map, params.layer_b);
-      if (!a) throw new Error("Layer not found: " + params.layer_a);
-      if (!b) throw new Error("Layer not found: " + params.layer_b);
+      var a = requireLayer(map, params.layer_a);
+      var b = requireLayer(map, params.layer_b);
       if (!a.isTileLayer || !b.isTileLayer) {
         throw new Error("Both layers must be tile layers");
       }
@@ -3136,8 +4043,9 @@ function getAnalysisCommands() {
       var onlyInB = 0;
       var differences = [];
 
-      for (var y = 0; y < map.height; y++) {
-        for (var x = 0; x < map.width; x++) {
+      var area = checkArea(map, unionBounds(layerBounds(map, a), layerBounds(map, b)));
+      for (var y = area.y; y < area.y + area.height; y++) {
+        for (var x = area.x; x < area.x + area.width; x++) {
           var cellA = a.cellAt(x, y);
           var cellB = b.cellAt(x, y);
           var aEmpty = !cellA || cellA.tileId === -1;
@@ -3155,7 +4063,7 @@ function getAnalysisCommands() {
             if (differences.length < 100) {
               differences.push({ x: x, y: y, type: "only_in_a" });
             }
-          } else if (cellA.tileId === cellB.tileId) {
+          } else if (cellKey(a, x, y) === cellKey(b, x, y)) {
             matching++;
           } else {
             different++;
@@ -3165,14 +4073,16 @@ function getAnalysisCommands() {
                 y: y,
                 type: "different",
                 tileIdA: cellA.tileId,
-                tileIdB: cellB.tileId
+                tileIdB: cellB.tileId,
+                tileA: cellKey(a, x, y),
+                tileB: cellKey(b, x, y)
               });
             }
           }
         }
       }
 
-      var total = map.width * map.height;
+      var total = area.width * area.height;
 
       return {
         layerA: params.layer_a,
@@ -3182,7 +4092,7 @@ function getAnalysisCommands() {
         different: different,
         onlyInA: onlyInA,
         onlyInB: onlyInB,
-        similarity: Math.round((matching / total) * 10000) / 100,
+        similarity: total > 0 ? Math.round((matching / total) * 10000) / 100 : 100,
         differences: differences,
         differencesTruncated: differences.length >= 100
       };
@@ -3192,26 +4102,51 @@ function getAnalysisCommands() {
       var map = requireMap();
       if (!params.layer) throw new Error("layer is required");
 
-      var layer = findLayer(map, params.layer);
-      if (!layer || !layer.isTileLayer) {
-        throw new Error("Tile layer not found: " + params.layer);
-      }
+      var layer = requireTileLayer(map, params.layer);
 
       var patternSize = params.size || 2;
       var patterns = {};
 
-      for (var y = 0; y <= map.height - patternSize; y++) {
-        for (var x = 0; x <= map.width - patternSize; x++) {
+      var b = checkArea(map, layerBounds(map, layer));
+      if (b.width < patternSize || b.height < patternSize) {
+        return { layer: params.layer, patternSize: patternSize, uniquePatterns: 0, repeatingPatterns: 0, topPatterns: [] };
+      }
+      var work = Math.max(0, b.width - patternSize + 1) * Math.max(0, b.height - patternSize + 1) * patternSize * patternSize;
+      if (map.infinite && work > 50000000) {
+        throw new Error("Patterns of " + patternSize + "x" + patternSize + " are too many to go through: the tiles are spread over " +
+          b.width + "x" + b.height + " cells of this infinite map. Use a smaller size");
+      }
+
+      // Cells of the rows in use, so that each cell is read once.
+      var rows = {};
+      function readRow(y) {
+        var row = { ids: [], keys: [] };
+        for (var x = b.x; x < b.x + b.width; x++) {
+          var cell = layer.cellAt(x, y);
+          row.ids.push(cell ? cell.tileId : -1);
+          row.keys.push(cellKey(layer, x, y));
+        }
+        return row;
+      }
+
+      for (var y = b.y; y <= b.y + b.height - patternSize; y++) {
+        delete rows[y - 1];
+        for (var ry = y; ry < y + patternSize; ry++) if (!rows[ry]) rows[ry] = readRow(ry);
+        for (var x = b.x; x <= b.x + b.width - patternSize; x++) {
+          var ids = [];
           var key = [];
           for (var dy = 0; dy < patternSize; dy++) {
             for (var dx = 0; dx < patternSize; dx++) {
-              var cell = layer.cellAt(x + dx, y + dy);
-              key.push(cell ? cell.tileId : -1);
+              ids.push(rows[y + dy].ids[x - b.x + dx]);
+              key.push(rows[y + dy].keys[x - b.x + dx]);
             }
           }
           var patternKey = key.join(",");
           if (!patterns[patternKey]) {
-            patterns[patternKey] = { count: 0, firstAt: { x: x, y: y }, tileIds: key };
+            patterns[patternKey] = { count: 0, firstAt: { x: x, y: y }, tileIds: ids };
+            if (map.tilesets.length > 1) {
+              patterns[patternKey].tilesets = key.map(function (k) { return k ? k.split("#")[0] : null; });
+            }
           }
           patterns[patternKey].count++;
         }
@@ -3301,11 +4236,18 @@ function getSmartTileCommands() {
       if (terrainGrid[r].length > gridWidth) gridWidth = terrainGrid[r].length;
     }
 
+    // Two cells around: the neighbours that are updated look at their own neighbours.
     var terrainMap = {};
-    var minX = Math.max(0, originX - 1);
-    var minY = Math.max(0, originY - 1);
-    var maxX = Math.min(map.width - 1, originX + gridWidth);
-    var maxY = Math.min(map.height - 1, originY + gridHeight);
+    var minX = originX - 2;
+    var minY = originY - 2;
+    var maxX = originX + gridWidth + 1;
+    var maxY = originY + gridHeight + 1;
+    if (!map.infinite) {
+      minX = Math.max(0, minX);
+      minY = Math.max(0, minY);
+      maxX = Math.min(map.width - 1, maxX);
+      maxY = Math.min(map.height - 1, maxY);
+    }
 
     var tileToTerrain = rules.tile_to_terrain || {};
     for (var ey = minY; ey <= maxY; ey++) {
@@ -3329,7 +4271,7 @@ function getSmartTileCommands() {
         if (terrainName && terrainName !== "") {
           var px = originX + col;
           var py = originY + row;
-          terrainMap[px + "," + py] = terrainName;
+          if (inMap(map, px, py)) terrainMap[px + "," + py] = terrainName;
           placementKeys[px + "," + py] = true;
         }
       }
@@ -3338,11 +4280,16 @@ function getSmartTileCommands() {
     var cellsToResolve = [];
     var resolveSet = {};
 
+    var requested = 0;
     for (var pkey in placementKeys) {
-      resolveSet[pkey] = true;
+      requested++;
       var parts = pkey.split(",");
-      cellsToResolve.push({ x: parseInt(parts[0]), y: parseInt(parts[1]) });
+      var cellX = parseInt(parts[0]), cellY = parseInt(parts[1]);
+      if (!inMap(map, cellX, cellY)) continue;
+      resolveSet[pkey] = true;
+      cellsToResolve.push({ x: cellX, y: cellY });
     }
+    checkCellsInside(map, cellsToResolve.length, requested);
 
     if (updateNeighbors) {
       var dx = [-1, 0, 1, -1, 1, -1, 0, 1];
@@ -3355,8 +4302,7 @@ function getSmartTileCommands() {
           var nx = cx + dx[di];
           var ny = cy + dy[di];
           var nk = nx + "," + ny;
-          if (nx >= 0 && ny >= 0 && nx < map.width && ny < map.height
-              && terrainMap[nk] && !placementKeys[nk] && !resolveSet[nk]) {
+          if (inMap(map, nx, ny) && terrainMap[nk] && !placementKeys[nk] && !resolveSet[nk]) {
             resolveSet[nk] = true;
             neighborCells.push({ x: nx, y: ny });
           }
@@ -3533,7 +4479,21 @@ function getSmartTileCommands() {
         terrain_tiles: terrainTiles
       };
 
-      runMacro(map, "Define autotile rules", function () {
+      var symbols = {};
+      for (var sn in terrainTypes) {
+        var symbol = terrainTypes[sn].symbol;
+        if (symbols[symbol]) warn("Terrains '" + symbols[symbol] + "' and '" + sn + "' share the symbol '" + symbol + "'; get_semantic_map cannot tell them apart");
+        symbols[symbol] = sn;
+      }
+      var previous = null;
+      try { previous = loadRules(ts); } catch (e) { previous = null; }
+      var gone = previous ? Object.keys(previous.terrain_types).filter(function (n) { return !terrainTypes[n]; }) : [];
+      if (gone.length) {
+        warn("The earlier rules were replaced, and these terrains are gone: " + gone.join(", ") +
+          ". Pass all terrains in one call to keep them");
+      }
+
+      runMacro(ts, "Define autotile rules", function () {
         ts.setProperty(RULES_PROPERTY, JSON.stringify(rules));
       });
 
@@ -3565,13 +4525,15 @@ function getSmartTileCommands() {
         throw new Error("No autotile rules defined for tileset '" + ts.name + "'. Use define_autotile_rules first.");
       }
 
-      var startX = params.x || 0;
-      var startY = params.y || 0;
-      var width = params.width || map.width;
-      var height = params.height || map.height;
+      var bounds = layerBounds(map, layer);
+      var startX = params.x !== undefined ? params.x : bounds.x;
+      var startY = params.y !== undefined ? params.y : bounds.y;
+      var width = params.width || Math.max(0, bounds.x + bounds.width - startX);
+      var height = params.height || Math.max(0, bounds.y + bounds.height - startY);
 
-      if (startX + width > map.width) width = map.width - startX;
-      if (startY + height > map.height) height = map.height - startY;
+      checkArea(map, { width: width, height: height });
+      if (!map.infinite && startX + width > map.width) width = map.width - startX;
+      if (!map.infinite && startY + height > map.height) height = map.height - startY;
 
       var tileToTerrain = rules.tile_to_terrain || {};
       var terrainTypes = rules.terrain_types || {};
@@ -3709,7 +4671,15 @@ function getWangPlacementCommands() {
     return nameToIndex;
   }
 
-  function resolveColorValue(value, nameMap) {
+  function resolveColorValue(value, nameMap, colorCount) {
+    var index = colorIndex(value, nameMap);
+    if (index < 0 || index > colorCount) {
+      throw new Error("Terrain color " + value + " does not exist. Use 1-" + colorCount + " or a name, 0 for no change");
+    }
+    return index;
+  }
+
+  function colorIndex(value, nameMap) {
     if (typeof value === "number") return value;
     if (typeof value === "string") {
       if (value === "" || value === "0") return 0;
@@ -3734,6 +4704,21 @@ function getWangPlacementCommands() {
       lookup[key].push(tile.id);
     }
     return lookup;
+  }
+
+  /**
+   * Terrain a placed tile stands for: the topLeft corner in corner sets, else
+   * its most frequent color (edge sets have no corners). 0 when it has none.
+   */
+  function ownColor(ws, wangId) {
+    if (!wangId) return 0;
+    if (ws.type === WangSet.Corner) return wangId[7];
+    var counts = {}, best = 0;
+    wangId.forEach(function (v) {
+      if (v > 0) counts[v] = (counts[v] || 0) + 1;
+      if (v > 0 && (!best || counts[v] > counts[best])) best = v;
+    });
+    return best;
   }
 
   function computeWangId(x, y, colorMap, mapWidth, mapHeight, wsType) {
@@ -3765,6 +4750,7 @@ function getWangPlacementCommands() {
     var e = has(x + 1, y);
     var s = has(x, y + 1);
     var w = has(x - 1, y);
+    if (wsType === WangSet.Edge) return [n, 0, e, 0, s, 0, w, 0];
 
     var ne = (n && e && has(x + 1, y - 1)) ? selfColor : 0;
     var se = (e && s && has(x + 1, y + 1)) ? selfColor : 0;
@@ -3774,23 +4760,23 @@ function getWangPlacementCommands() {
     return [n, ne, e, se, s, sw, w, nw];
   }
 
-  function findTileForWangId(wangId, lookup) {
+  function findTileForWangId(wangId, lookup, wsType, color) {
     var key = wangId.join(",");
     if (lookup[key] && lookup[key].length > 0) {
       return { tileId: lookup[key][0], exact: true };
     }
 
-    // Fallback: find closest match by hamming distance (corners only)
+    // Fallback: the closest match. Corner sets compare corners; the others
+    // compare all positions and avoid tiles of another terrain.
+    var corner = wsType === WangSet.Corner;
     var bestDist = 999;
     var bestTileId = -1;
     for (var lkey in lookup) {
       var parts = lkey.split(",");
       var dist = 0;
-      for (var ci = 0; ci < 8; ci += 2) { // skip edges (always 0)
-        // Compare corners at indices 1,3,5,7
-      }
-      for (var ci2 = 1; ci2 < 8; ci2 += 2) {
-        if (parseInt(parts[ci2]) !== wangId[ci2]) dist++;
+      for (var ci = corner ? 1 : 0; ci < 8; ci += corner ? 2 : 1) {
+        var v = parseInt(parts[ci]);
+        if (v !== wangId[ci]) dist += !corner && v > 0 && v !== color ? 10 : 1;
       }
       if (dist < bestDist) {
         bestDist = dist;
@@ -3804,21 +4790,36 @@ function getWangPlacementCommands() {
   }
 
   function readExistingColors(layer, tileset, ws, minX, minY, maxX, maxY, map) {
-    var colorMap = {};
+    var colorMap = {}, wangIds = {};
     for (var ey = minY; ey <= maxY; ey++) {
       for (var ex = minX; ex <= maxX; ex++) {
-        if (ex < 0 || ey < 0 || ex >= map.width || ey >= map.height) continue;
+        if (!inMap(map, ex, ey)) continue;
         var cell = layer.cellAt(ex, ey);
         if (cell.tileId === -1) continue;
         var tile = layer.tileAt(ex, ey);
         if (!tile || !tile.tileset || tile.tileset.name !== tileset.name) continue;
-        var wangId = ws.wangId(tile);
-        if (wangId && wangId[7] > 0) {
-          colorMap[ex + "," + ey] = wangId[7]; // topLeft = self terrain
+        var wangId = cellWangId(ws, tile, cell);
+        var own = ownColor(ws, wangId);
+        if (own > 0) {
+          colorMap[ex + "," + ey] = own;
+          wangIds[ex + "," + ey] = map.orientation === TileMap.Hexagonal &&
+            (cell.flippedAntiDiagonally || cell.rotatedHexagonal120) ? "rotated" : wangId.join(",");
         }
       }
     }
-    return colorMap;
+    return { colors: colorMap, wangIds: wangIds };
+  }
+
+  /** Wang ID of a tile as it is shown in the cell, flips included. */
+  function cellWangId(ws, tile, cell) {
+    var id = ws.wangId(tile);
+    if (!id) return id;
+    // Positions run clockwise from the top edge; turning over maps i to n - i.
+    function turned(from, n) { return from.map(function (_, i) { return from[(n - i) % 8]; }); }
+    if (cell.flippedAntiDiagonally) id = turned(id, 14);
+    if (cell.flippedHorizontally) id = turned(id, 8);
+    if (cell.flippedVertically) id = turned(id, 12);
+    return id;
   }
 
   return {
@@ -3853,22 +4854,23 @@ function getWangPlacementCommands() {
       var lookup = buildWangIdLookup(ts, ws);
 
       // Read existing colors in expanded region
-      var minX = originX - 1;
-      var minY = originY - 1;
+      var minX = originX - 2;
+      var minY = originY - 2;
       var maxX = originX + gridWidth + 1;
       var maxY = originY + gridHeight + 1;
-      var colorMap = readExistingColors(layer, ts, ws, minX, minY, maxX, maxY, map);
+      var existing = readExistingColors(layer, ts, ws, minX, minY, maxX, maxY, map);
+      var colorMap = existing.colors;
 
       // Overlay new placements
       var placementKeys = {};
       for (var row = 0; row < gridHeight; row++) {
         for (var col = 0; col < (terrainGrid[row] ? terrainGrid[row].length : 0); col++) {
           var val = terrainGrid[row][col];
-          var colorIdx = resolveColorValue(val, nameMap);
+          var colorIdx = resolveColorValue(val, nameMap, ws.colorCount);
           if (colorIdx > 0) {
             var px = originX + col;
             var py = originY + row;
-            colorMap[px + "," + py] = colorIdx;
+            if (inMap(map, px, py)) colorMap[px + "," + py] = colorIdx;
             placementKeys[px + "," + py] = true;
           }
         }
@@ -3878,17 +4880,24 @@ function getWangPlacementCommands() {
       var cellsToResolve = [];
       var resolveSet = {};
 
+      var requested = 0;
       for (var pkey in placementKeys) {
-        resolveSet[pkey] = true;
+        requested++;
         var parts = pkey.split(",");
-        cellsToResolve.push({ x: parseInt(parts[0]), y: parseInt(parts[1]) });
+        var cellX = parseInt(parts[0]), cellY = parseInt(parts[1]);
+        if (!inMap(map, cellX, cellY)) continue;
+        resolveSet[pkey] = true;
+        cellsToResolve.push({ x: cellX, y: cellY });
       }
+      checkCellsInside(map, cellsToResolve.length, requested);
 
       // Add neighbor cells
       if (updateNeighbors) {
-        // Corner type: only 3 offsets. Mixed/Edge: all 8 neighbors.
+        // Corner type: only 3 offsets. Edge: the 4 that share an edge. Mixed: all 8 neighbors.
         var offsets = (ws.type === WangSet.Corner)
           ? [[-1, -1], [0, -1], [-1, 0]]
+          : ws.type === WangSet.Edge
+          ? [[0, -1], [-1, 0], [1, 0], [0, 1]]
           : [[-1, -1], [0, -1], [1, -1], [-1, 0], [1, 0], [-1, 1], [0, 1], [1, 1]];
         var neighborCells = [];
         for (var ci = 0; ci < cellsToResolve.length; ci++) {
@@ -3896,8 +4905,7 @@ function getWangPlacementCommands() {
             var nx = cellsToResolve[ci].x + offsets[oi][0];
             var ny = cellsToResolve[ci].y + offsets[oi][1];
             var nk = nx + "," + ny;
-            if (nx >= 0 && ny >= 0 && nx < map.width && ny < map.height
-                && colorMap[nk] && !placementKeys[nk] && !resolveSet[nk]) {
+            if (inMap(map, nx, ny) && colorMap[nk] && !placementKeys[nk] && !resolveSet[nk]) {
               resolveSet[nk] = true;
               neighborCells.push({ x: nx, y: ny });
             }
@@ -3911,13 +4919,21 @@ function getWangPlacementCommands() {
       var unmatchedCells = [];
       var placedCount = 0;
       var neighborCount = 0;
+      var rotatedNeighbors = 0;
 
       for (var ci2 = 0; ci2 < cellsToResolve.length; ci2++) {
         var c = cellsToResolve[ci2];
         if (!colorMap[c.x + "," + c.y]) continue;
 
         var wangId = computeWangId(c.x, c.y, colorMap, map.width, map.height, ws.type);
-        var match = findTileForWangId(wangId, lookup);
+        // A neighbour that already fits stays: it may be a variant or flipped.
+        var before = placementKeys[c.x + "," + c.y] ? null : existing.wangIds[c.x + "," + c.y];
+        if (before === wangId.join(",")) continue;
+        if (before === "rotated") { // by 60 or 120 degrees, which wang IDs cannot follow
+          rotatedNeighbors++;
+          continue;
+        }
+        var match = findTileForWangId(wangId, lookup, ws.type, colorMap[c.x + "," + c.y]);
 
         if (!match) {
           unmatchedCells.push({ x: c.x, y: c.y, wangId: wangId });
@@ -3935,6 +4951,10 @@ function getWangPlacementCommands() {
         } else {
           neighborCount++;
         }
+      }
+
+      if (rotatedNeighbors) {
+        warn(rotatedNeighbors + " rotated tile(s) next to the new terrain were left as they are; check whether they still fit");
       }
 
       // Batch place
@@ -3974,12 +4994,15 @@ function getWangPlacementCommands() {
       }
       if (!ws) throw new Error("Terrain set not found: " + wsName);
 
-      var startX = params.x || 0;
-      var startY = params.y || 0;
-      var width = params.width || map.width;
-      var height = params.height || map.height;
-      if (startX + width > map.width) width = map.width - startX;
-      if (startY + height > map.height) height = map.height - startY;
+      var bounds = layerBounds(map, layer);
+      var startX = params.x !== undefined ? params.x : bounds.x;
+      var startY = params.y !== undefined ? params.y : bounds.y;
+      var width = params.width || Math.max(0, bounds.x + bounds.width - startX);
+      var height = params.height || Math.max(0, bounds.y + bounds.height - startY);
+
+      checkArea(map, { width: width, height: height });
+      if (!map.infinite && startX + width > map.width) width = map.width - startX;
+      if (!map.infinite && startY + height > map.height) height = map.height - startY;
 
       // Build color name legend
       var indexToName = {};
@@ -3988,15 +5011,17 @@ function getWangPlacementCommands() {
       }
       indexToName[0] = "(empty)";
 
-      // Build symbol map (first char of name)
+      // One character per terrain: a letter of its name, else any free one
       var indexToSymbol = { 0: " " };
-      var usedSymbols = {};
+      var usedSymbols = { " ": true, "?": true };
       for (var idx in indexToName) {
         if (idx === "0") continue;
-        var name = indexToName[idx];
-        var sym = name.charAt(0).toUpperCase();
-        if (usedSymbols[sym]) {
-          sym = name.charAt(0).toUpperCase() + name.charAt(1).toLowerCase();
+        var name = indexToName[idx].replace(/\s/g, "");
+        var candidates = name.toUpperCase() + name.toLowerCase() +
+          "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789#$%&*+-=@";
+        var sym = "?";
+        for (var ch = 0; ch < candidates.length; ch++) {
+          if (!usedSymbols[candidates.charAt(ch)]) { sym = candidates.charAt(ch); break; }
         }
         usedSymbols[sym] = true;
         indexToSymbol[idx] = sym;
@@ -4022,7 +5047,7 @@ function getWangPlacementCommands() {
             continue;
           }
           var wangId = ws.wangId(tile);
-          var colorIdx = (wangId && wangId[7] > 0) ? wangId[7] : 0;
+          var colorIdx = ownColor(ws, wangId);
           asciiLine += indexToSymbol[colorIdx] || "?";
           jsonRow.push(colorIdx > 0 ? indexToName[colorIdx] : null);
         }
@@ -4034,6 +5059,7 @@ function getWangPlacementCommands() {
       for (var si in indexToSymbol) {
         legend[indexToSymbol[si]] = indexToName[si];
       }
+      legend["?"] = "(tile of another tileset)";
 
       return {
         ascii: asciiLines.join("\n"),
@@ -4327,9 +5353,18 @@ function processCommand(request) {
 
   _commandsHandled++;
   try {
+    _warnings = [];
+    _fileCache = {};
+    _written = [];
     var result = router.execute(method, params);
+    _fileCache = {};
+    _written = [];
+    if (_warnings.length && result && typeof result === "object") result.warnings = _warnings;
     return { jsonrpc: "2.0", result: toJsonSafe(result), id: id };
   } catch (e) {
+    _warnings = [];
+    _fileCache = {};
+    _written = [];
     var errorMsg = (e && e.message) ? e.message : String(e);
     _lastError = method + ": " + errorMsg;
     tiled.log("[Tiled MCP] Command error (" + method + "): " + errorMsg);

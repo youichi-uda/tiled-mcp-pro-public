@@ -5,6 +5,81 @@ All notable changes to Tiled MCP Pro are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.2] - 2026-12-24
+
+Both the server and the extension change. Answers now carry `warnings` when a call worked
+but something needs attention.
+
+### Fixed
+- Changing a custom property without `type` keeps its type (float, color, file, object, bool,
+  enum, inherited class members). Values that do not fit a given type are refused.
+- `save_map` and `close_map` name external tilesets with unsaved changes; `save_tilesets: true`
+  saves them too. Changes to embedded tilesets count as unsaved changes of the map.
+- Terrain placed step by step stays joined to what is already there, and edge sets (fences,
+  roads) get tiles of the requested terrain.
+- Fill, clear and terrain tools count only tiles inside the map and refuse areas outside it.
+- Infinite maps: clear, statistics, flood fill and terrain tools see all tiles, not only the
+  start size.
+- `place_wang_terrain` leaves neighbours alone that already fit, so variants and flipped tiles stay.
+- `create_map` with `overwrite` replaces an open copy of the map as well.
+- An open file is recognised through symbolic links and, on Windows, junctions and `subst` drives,
+  so its unsaved changes are not written over.
+- `auto_map` refuses an incomplete region instead of changing the whole map.
+- `validate_map` and `open_map` report missing images and tilesets.
+- `open_map` and `save_map` say when custom types (enums, classes) are lost because the project
+  that defines them is not open.
+- `add_object` with `polygon` or `text` but no `shape` creates that shape; `add_objects_batch`
+  accepts `text_color`.
+- Layer comparison, statistics and patterns tell tiles of different tilesets apart.
+- An answer above the 10 MB limit of MCP clients is an error instead of a lost connection.
+
+### Added
+- Arguments a tool does not have are named in the answer.
+- `undo_map`, `redo_map` and `auto_map` say whether the map changed; `resize_map` and
+  `remove_layer` say what was removed; `set_layer_property` returns the stored value.
+- Layers inside groups can be addressed as `Group/Layer`.
+
+### Known limitations
+- To keep a number an int or a float, the extension lets Tiled write a temporary copy of the
+  map or tileset. Without a writable temporary folder with enough space, or when the property
+  name contains control characters, a change without `type` is refused and nothing is changed.
+  Pass `type` then.
+- Windows: a file opened through a junction or `subst` drive is recognised only when its folder
+  is writable, and a path in other upper or lower case only when its folder can be listed.
+  Otherwise the tools treat it as a file that is not open, so unsaved changes in it are not protected.
+- Setting thousands of properties in one call takes long, because Tiled does (5,000 on one map: about 13 s).
+- Not tested with Tiled 1.11 or on Linux.
+
+### 分かっている限界
+- 数の値が整数か小数かを保つため、拡張は Tiled に地図やタイルセットの一時的な写しを書かせます。
+  書き込めて空きのある一時フォルダーが無い時と、プロパティの名前に制御文字がある時は、`type` の無い変更を断り、
+  何も変えません。その時は `type` を渡してください。
+- Windows: ジャンクションや `subst` のドライブから開いたファイルは、そのフォルダーに書き込める時だけ見分けられます。
+  大文字と小文字が違うパスは、フォルダーの一覧を読める時だけ見分けられます。見分けられない時は、開いていない
+  ファイルとして扱うので、保存していない変更は守られません。
+- 1 回で何千ものプロパティを設定すると、Tiled の側で時間がかかります（1 つの地図に 5,000 個で約 13 秒）。
+- Tiled 1.11 と Linux では試していません。
+
+## [1.1.1] - 2026-12-09
+
+Server-only fix, verified on Windows 11 and macOS. The extension changes only its
+version number; replacing the `server/` folder is enough, installing the new
+`tiled_mcp_pro.js` as well keeps *MCP: Show Status* in step.
+
+### Fixed
+- The first tool call no longer fails with "Tiled did not connect to port 6520 within
+  8000ms" when Tiled was started after the MCP server and is still starting up. While a
+  Tiled process is running (checked when the call arrives and again at the 8 s mark), the
+  call waits up to 60 s for the extension to connect and then runs. With no Tiled process
+  it still fails after 8 s. If a running Tiled never connects, the error now says so and
+  points to *MCP: Reconnect*.
+
+### Added
+- Unit tests for the connect wait (`cd mcp/server && npm test`, no Tiled needed).
+
+### Security
+- Dependency: cross-spawn in the bundled package-lock.json moves from 7.0.x to 7.1.2 (fixes command-injection advisories on Windows, reached through the MCP SDK).
+
 ## [1.1.0] - 2026-11-28
 
 First public release. **105 tools** (63 in `--lite` mode), live-tested against
